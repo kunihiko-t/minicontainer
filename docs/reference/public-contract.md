@@ -19,7 +19,7 @@ command名と引数構文は`minictr help`のusage行が正であり、tracked M
 | --- | --- | --- |
 | `run` | guestの標準出力をstdoutへ透過し、guestの終了codeをそのまま返す。`--detach`ではinstance id `i-<pid>`を1行で返す | 実QEMU E2E (happy/timeout/sigint/sigterm/crash/detached/detached exit/stdin/stress)、unit test |
 | `ps` | state fileのあるinstanceを`INSTANCE`、`PID`、`IMAGE`、`STATE`、`AGE`の5列で出す。liveとstaleとcorruptを区別する | 実QEMU E2E (detached、detached exit、stale行、crash回復、stress終了時の空確認)、unit test |
-| `stop` | pid identityを照合してからQEMUを終了させ、payload directoryとstate fileを回収してinstance idを出す。staleとcorruptを区別する | 実QEMU E2E (detached回収、detached exit回収、crash回収、stress)、unit test |
+| `stop` | pid identityを照合してからQEMUを終了させ、payload directoryとstate fileを回収してinstance idを出す。staleとcorruptを区別する。`start`の記録IDでは、その記録が保存した登録だけを止め、監視役が結果を確定させてから記録IDを出す | 実QEMU E2E (detached回収、detached exit回収、crash回収、stress、監視起動の記録IDでの停止)、unit test |
 | `doctor` | QEMU version、kernel file、store rootを診断し、`ok`または`fail`と`summary`を出す | CI smoke (ubuntu、macOS)、unit test |
 | `image build` | ELFと`--arg`からcanonical bundleをbuildし、digest行`sha256:<hex>`を出す | 実QEMU E2E、CI OCI interop step、unit test |
 | `image import` | bundle fileを検証してstoreへ登録する | CI互換性fixture step (ABI v1.0受理)、unit test |
@@ -140,6 +140,12 @@ exitedとfailedの記録は保存長との一致を確かめてから出し、ru
 読取失敗は標準出力へ何も出さずに125、`i-<pid>` やIDの構文不正は2で終わる。二つのstreamの前後関係は保証しない。
 `--follow` は監視役が書き込み得る間は増えた分を出し続け、記録が確定（または監視役を失ってunknownに）した後に0で終わる。出したbyteの合計は `logs` と一致する。SIGINT/SIGTERMは追従だけを中断して125で終わり、実行は継続する。追従の途中の読取失敗は、出したbyteを残して125で終わる。
 検証根拠は unit test（`logs_split_saved_output_back_onto_stdout_and_stderr`、`logs_fail_without_output_when_the_record_cannot_be_read`、`logs_rejects_other_ids_and_options_before_touching_the_store`、`logs_takes_one_record_id_and_an_optional_store`、`logs_follow_prints_new_output_until_the_supervisor_stops_writing`、`logs_follow_stops_on_a_signal_and_leaves_the_run_alone`、`logs_are_read_from_an_offset_and_never_shrink`）と、通常実QEMU E2E（正常終了とecho終了後の出力一致、実行中の記録の0、instance idの拒否、起動直後からの `--follow` の出力一致と、期限で終わる実行を追従した後の待たない `status` の確定結果）である。詳細は [監視起動の契約](supervised-v1.md) にある。
+
+## 監視記録の停止
+
+`minictr stop` は `start` の記録IDも受理する。記録が起動時に保存したQEMUのstateと同じ登録が残っている場合だけ、そのinstanceを `stop i-<pid>` と同じ照合と手順で止めて回収し、監視役が結果を確定させてから記録IDを1行出して0で終わる。終了直後の `status` は待たずに確定結果（監視役が生きていればfailed、失っていればunknown）を返す。保存結果とlogは消さない。
+登録が残っていない記録（確定済み、二度目の `stop`、旧記録）とPID再利用で別runの登録へ置き換わった記録には触れず、読取失敗とともに標準出力へ何も出さずに125、IDの構文不正は2で終わる。
+検証根拠は unit test（`stop_by_record_collects_its_qemu_and_returns_after_the_supervisor_settles`、`stop_registered_touches_only_the_expected_registration`、`a_registration_left_by_a_dead_qemu_is_registered_but_not_active`、`reused_pid_or_replaced_state_has_no_active_link`、`parses_stop_with_defaults_and_options`、`rejects_invalid_stop_arguments`）と、通常実QEMU E2E（実行中の記録を記録IDで止めた出力、直後の待たない `status` のfailed、二度目の `stop` の125）である。詳細は [監視起動の契約](supervised-v1.md) にある。
 
 ## 保存記録の一覧と削除
 

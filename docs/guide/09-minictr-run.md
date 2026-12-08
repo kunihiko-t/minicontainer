@@ -16,7 +16,7 @@ usage: minictr record list [--store PATH]
 usage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>
 usage: minictr record prune [--store PATH] [--dry-run] [--force]
 usage: minictr ps [--store PATH]
-usage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>
+usage: minictr stop [--store PATH] [--timeout-ms N] ID
 usage: minictr doctor [--store PATH] [--kernel PATH]
 usage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF
 usage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]
@@ -68,7 +68,7 @@ FILEは`--store`と同じくOS pathとして非UTF-8 byteを透過的に扱う�
 `record remove`は`logs`と同じく記録IDだけを一つ取り、`--store`を一度だけ指定できる。`--follow`は受け付けない。
 `record prune`は`image prune`と同じくpositionalを取らず、`--store`と値なしflagの`--dry-run`と`--force`だけを一度ずつ指定できる。`--dry-run`と`--force`の併用と、flagへの`=値`の付与は型付きerrorになる。
 `record`にsubcommandがない場合はcommand不足、未知のsubcommandは未知commandの型付きerrorになる。
-`stop`は`i-<pid>`の形のinstance idを一つ取り、`--store`と`--timeout-ms`を一度ずつ指定できる。
+`stop`は`i-<pid>`の形のinstance idか`start`が返した記録IDを一つ取り、`--store`と`--timeout-ms`を一度ずつ指定できる。
 idの形が合わない引数は型付きerrorであり、state fileを引く前に拒否する。
 `image inspect`はIMAGEを一つ取り、`--store`を前後どこに置いてもよい。
 `image remove`もIMAGEを一つ取り、`--store`を前後どこに置いてもよい。
@@ -194,6 +194,11 @@ i-40231
 
 記録されたprocessが既に居ない場合はsignalを送らず、残骸だけを回収して`was already gone`を標準エラー出力へ出して0で終わる。
 state fileが無いidは終了code 125、corruptなfileはprocessにもfileにも触れず125で終わる。
+
+`stop`へ`start`の記録IDを渡すと、その記録が起動したQEMUを同じ照合と手順で止め、監視役が結果を確定させてから記録IDの一行を出して0で終わる。
+終了直後の`status`は待たずに`failed`（監視役を失っていれば`unknown`）を返し、保存結果とlogは残る。
+止めるのは記録が起動時に保存したQEMUの登録だけで、PIDの再利用で別のrunが同じinstance idへ登録した後は触れない。
+止める登録の無い記録（確定済みの記録や二度目の`stop`）は、何も出さずに終了code 125になる。
 
 ## 実行前の診断
 

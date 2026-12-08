@@ -132,6 +132,29 @@ impl InstanceDir {
     /// staleなstateはprocessへ触れずに残骸だけを回収して`AlreadyGone`を
     /// 返す。corruptなstateはidentityを信頼できないため一切触れない。
     pub fn stop(&self, id: &str, grace: Duration) -> Result<StopReport, StopError> {
+        self.stop_matching(id, None, grace)
+    }
+
+    /// `stop`と同じ停止と回収を、登録中のstateが`expected`と同じ場合だけ
+    /// 行う。監視記録が起動時に保存したstateを渡し、そのrunのQEMUだけを
+    /// 止める。違うstateは、記録のQEMUが回収された後にPIDの再利用で別の
+    /// runが同じidへ登録したものなので、processにもfileにも触れずに
+    /// `StopError::Unknown`を返す。
+    pub fn stop_registered(
+        &self,
+        id: &str,
+        expected: &InstanceState,
+        grace: Duration,
+    ) -> Result<StopReport, StopError> {
+        self.stop_matching(id, Some(expected), grace)
+    }
+
+    fn stop_matching(
+        &self,
+        id: &str,
+        expected: Option<&InstanceState>,
+        grace: Duration,
+    ) -> Result<StopReport, StopError> {
         let Some(path) = self.state_path(id) else {
             return Err(StopError::InvalidId(id.to_owned()));
         };
@@ -141,6 +164,9 @@ impl InstanceDir {
         let InstanceRow::Known { state, status, .. } = row else {
             return Err(StopError::Corrupt(id.to_owned()));
         };
+        if expected.is_some_and(|expected| *expected != state) {
+            return Err(StopError::Unknown(id.to_owned()));
+        }
 
         let outcome = match status {
             InstanceStatus::Stale => StopOutcome::AlreadyGone,
@@ -542,6 +568,43 @@ mod tests {
             dir.stop(&id, Duration::from_secs(1)),
             Err(StopError::Unknown(_))
         ));
+    }
+
+    // Catches a record-driven stop hitting another run: once the recorded
+    // QEMU is collected, a later run can register the same `i-<pid>` after
+    // pid reuse. Only the registration the record saved may be stopped.
+    #[test]
+    #[cfg(unix)]
+    fn stop_registered_touches_only_the_expected_registration() {
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let mut sleeper = spawn_group_sleeper();
+        let payload = payload_root();
+        let handle = dir
+            .register(
+                "hello",
+                sleeper.id(),
+                helper_program().as_os_str(),
+                &payload,
+            )
+            .unwrap();
+        let id = handle.id().to_owned();
+        let mut other_run = handle.state().clone();
+        other_run.image = "other-run".to_owned();
+
+        assert!(matches!(
+            dir.stop_registered(&id, &other_run, Duration::from_secs(1)),
+            Err(StopError::Unknown(unknown)) if unknown == id
+        ));
+        assert!(crate::instance::process_exists(sleeper.id()));
+        assert!(payload.exists());
+        assert_eq!(dir.list().unwrap().len(), 1);
+
+        let report = dir.stop_registered(&id, handle.state(), Duration::from_secs(2));
+        sleeper.wait().unwrap();
+        assert_eq!(report.unwrap().outcome, StopOutcome::Stopped);
+        assert!(!payload.exists());
+        assert!(dir.list().unwrap().is_empty());
     }
 
     // Catches a forged payload path being deleted: the recorded path must

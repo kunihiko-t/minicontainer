@@ -216,7 +216,7 @@ usage: minictr record list [--store PATH]
 usage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>
 usage: minictr record prune [--store PATH] [--dry-run] [--force]
 usage: minictr ps [--store PATH]
-usage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>
+usage: minictr stop [--store PATH] [--timeout-ms N] ID
 usage: minictr doctor [--store PATH] [--kernel PATH]
 usage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF
 usage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]
@@ -275,6 +275,7 @@ stdout、stderr、診断の合計は表示済みも含めて1 MiBが上限であ
 
 `ps`はrunが記録したinstanceを`live`、`stale`、`corrupt`の状態つきで一覧する。
 `stop`はpid identityを照合してからQEMUのprocess groupへSIGTERMを送り、2秒のgrace（`--timeout-ms`で変更）の後も残ればSIGKILLし、payload directoryとstate fileを回収する。
+`stop`へ`start`の記録IDを渡すと、その記録が起動したQEMUを同じ手順で止め、監視役が結果を確定させてから記録IDを出す。
 形式は[instance state](docs/reference/instance-state.md)を参照する。
 
 ## 保証しない範囲
@@ -326,4 +327,4 @@ MiniContainerはMIT LicenseまたはApache License 2.0の条件で利用でき�
 詳細は[LICENSE-MIT](LICENSE-MIT)と[LICENSE-APACHE](LICENSE-APACHE)を参照する。
 SPDX表記は`MIT OR Apache-2.0`である。
 
-監視起動は `minictr start`、保存結果の再接続は `minictr status [--wait]`、保存した出力の表示と追従は `minictr logs [--follow]`、保存記録の一覧と削除は `minictr record list`、`minictr record remove`、`minictr record prune` を使う。契約と停止・復旧手順は [v1監視起動](docs/reference/supervised-v1.md) を参照する。
+監視起動は `minictr start`、保存結果の再接続は `minictr status [--wait]`、保存した出力の表示と追従は `minictr logs [--follow]`、実行の停止は記録IDを渡した `minictr stop`、保存記録の一覧と削除は `minictr record list`、`minictr record remove`、`minictr record prune` を使う。契約と停止・復旧手順は [v1監視起動](docs/reference/supervised-v1.md) を参照する。

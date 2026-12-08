@@ -37,11 +37,18 @@ logは利用者が `logs` を明示したときだけ表示し、`start` や `st
 SIGINT/SIGTERMは追従だけを中断して125で終わり、実行は継続する。実行を止めるのは `stop` である。
 追従の途中で記録を読めなくなった場合（削除、破損、logが短くなった場合を含む）は、それまでに出したbyteを残して標準エラー出力へ理由を出し、125で終わる。
 
-停止はINSTANCE列を使って従来の `minictr stop` を呼ぶ。保存結果とlogは削除しない。
+実行を止めるには `minictr stop` へ記録IDを渡す。保存結果とlogは削除しない。
 
 ```sh
-minictr stop --store /path/to/store i-12345
+minictr stop --store /path/to/store "$id"
 ```
+
+記録IDの `stop` は、記録が起動時に保存したQEMUのstateと同じ登録が残っている場合だけ、そのinstanceを従来の `stop` と同じ照合（pid・開始token・comm）と手順（SIGTERM、`--timeout-ms` のgrace後のSIGKILL、payloadとstateの回収）で止める。
+止めた後は監視役が結果を確定させるまで最大5秒待ってから、記録IDの一行を出して0で終わる。終了直後の `status` は待たずに確定結果を返し、監視役が生きていればfailed（125）、監視役を失っていればunknownである。
+監視役を失った記録のQEMUも止め、QEMUが既に終わって残ったstateは回収だけして標準エラー出力へ `already gone` を出す。
+現bootで登録が残っていない記録（確定済みの記録、二度目の `stop`、旧記録）と、PIDの再利用で別runの登録へ置き換わった記録には触れず、標準出力へ何も出さずに125で終わる。
+記録の欠落・破損・symlink・他owner・公開permissionも125、IDの構文不正は2で終わる。期限内に結果が確定しない場合は、QEMUを止めた後でも125で終わる。
+INSTANCE列を使った従来の `minictr stop i-<pid>` もそのまま使える。
 
 保存記録は明示的に消すまで `results/` に残る。`minictr record list` は記録を一覧し、`minictr record remove` は一つの記録を削除し、`minictr record prune` は消せる記録をまとめて削除する。
 
@@ -73,6 +80,6 @@ runningの記録とINSTANCE列に `i-<pid>` が出る記録は候補にせず、
 
 従来の `minictr run --detach` とps/stopの振る舞いは変更しない。従来の `i-<pid>` に対するstatusはunknownであり、staleを終了code0へ変換しない。
 
-監視役は通常のユーザーprocessで、サービス登録や追加権限を必要としない。起動前のsignalや期限切れは監視役へSIGTERMを送り、既存runtimeによる回収を待つ。SIGKILL・host再起動などで監視役が失われた場合、自動QEMU回収は保証しない。unknownと記録されたINSTANCE、または既存psを確認し、stopで残るstate/payloadを回収する。記録の破損・symlink・他owner・公開permissionは読取失敗として扱う。
+監視役は通常のユーザーprocessで、サービス登録や追加権限を必要としない。起動前のsignalや期限切れは監視役へSIGTERMを送り、既存runtimeによる回収を待つ。SIGKILL・host再起動などで監視役が失われた場合、自動QEMU回収は保証しない。unknownになった記録は記録IDの `stop` で、またはunknownと記録されたINSTANCEか既存psを確認して `stop i-<pid>` で、残るQEMU・state・payloadを回収する。記録の破損・symlink・他owner・公開permissionは読取失敗として扱う。
 
 内部の保存基盤は [run-recording.md](run-recording.md) を参照。`results/<id>/instance` は起動時の完全stateを保存するowner専用のQEMU関連sidecarで、既存snapshot形式は変更しない。共有logの合計上限は1 MiBで、`logs` も同じ上限で読む。保存記録は `record remove` か `record prune --force` で明示的に削除し、保持期間による自動削除はまだない。

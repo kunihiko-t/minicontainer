@@ -930,12 +930,16 @@ pub fn ps_resolved(resolved: &ResolvedPs, stdout: &mut dyn Write, stderr: &mut d
 /// 解決済み`stop`を実行し、process終了codeを返す。
 ///
 /// 成功時はinstance idだけをstdoutへ出す。既に消えていたinstanceは
-/// 残骸の回収だけを行い、その旨をstderrへ報告して成功とする。
+/// 残骸の回収だけを行い、その旨をstderrへ報告して成功とする。記録IDは
+/// `supervision::stop`が記録の登録したQEMUを止める。
 pub fn stop_resolved(
     resolved: &ResolvedStop,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    if resolved.id.starts_with("r-") {
+        return supervision::stop(resolved, stdout, stderr);
+    }
     let dir = match InstanceDir::open(&resolved.store) {
         Ok(dir) => dir,
         Err(error) => {

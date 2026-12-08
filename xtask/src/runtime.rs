@@ -699,7 +699,7 @@ fn run_revision_e2e(
     run_supervised_startup_failures(&minictr)?;
     run_supervised_cli(&minictr, &kernel, workspace)?;
     log(
-        "e2e: 監視CLIの再接続・保存logの表示・記録の一覧と削除・短命guest・timeout・stop競合・signal・監視役喪失と手動回収成功",
+        "e2e: 監視CLIの再接続・保存logの表示・記録の一覧と削除・短命guest・timeout・記録IDでのstop・signal・監視役喪失と手動回収成功",
     );
     run_recorded_foundation(&minictr, &kernel)?;
     log("e2e: 監視記録の正常終了・timeout・stop競合、再読取とcleanup成功");
@@ -997,14 +997,38 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 prune_keeps("実行中の記録")?;
             }
             match case {
+                // 記録IDで止めると、監視役が結果を確定させてから記録IDを出す。
+                // 終了直後の`status`は待たずにfailedを返し、二度目の`stop`は
+                // 止める登録が無いので何も出さずに125で終わる。
                 "stop" => {
-                    run_checked(
+                    let stopped = run_checked(
                         minictr,
-                        &args("stop", &["--timeout-ms", "100", &instance]),
+                        &args("stop", &["--timeout-ms", "100", &id]),
                         None,
                         &[],
                         COMMAND_TIMEOUT,
                     )?;
+                    if stopped != format!("{id}\n").into_bytes() {
+                        return Err(problem(format!("記録IDのstopの出力が不正: {stopped:?}")));
+                    }
+                    let after = inspect(false, "1000")?;
+                    if after.stdout != b"failed\t125\t-\n" {
+                        return Err(problem(format!(
+                            "記録IDのstopが結果の確定前に終わった: {after:?}"
+                        )));
+                    }
+                    let again = run_with_timeout(
+                        minictr,
+                        &args("stop", &[&id]),
+                        None,
+                        &[],
+                        COMMAND_TIMEOUT,
+                    )?;
+                    if again.status.code() != Some(125) || !again.stdout.is_empty() {
+                        return Err(problem(format!(
+                            "二度目の記録IDのstopが成功した: {again:?}"
+                        )));
+                    }
                 }
                 "interrupt" => {
                     signal_process(monitor, libc::SIGTERM).map_err(|e| problem(e.to_string()))?
