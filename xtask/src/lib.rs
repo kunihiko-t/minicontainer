@@ -24,11 +24,13 @@ enum Phase {
     ClippyBundle,
     ClippyProtocol,
     ClippyRuntime,
+    ClippyOci,
     ClippyMinictr,
     ClippyXtask,
     BundleTests,
     ProtocolTests,
     RuntimeTests,
+    OciTests,
     MinictrTests,
     XtaskTests,
     FuzzSmoke,
@@ -73,6 +75,16 @@ impl Phase {
                 "-D",
                 "warnings",
             ]),
+            Self::ClippyOci => Some(&[
+                "clippy",
+                "-p",
+                "minicontainer-oci",
+                "--all-targets",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ]),
             Self::ClippyMinictr => Some(&[
                 "clippy",
                 "-p",
@@ -96,6 +108,7 @@ impl Phase {
             Self::BundleTests => Some(&["test", "-p", "minicontainer-bundle", "--locked"]),
             Self::ProtocolTests => Some(&["test", "-p", "minicontainer-protocol", "--locked"]),
             Self::RuntimeTests => Some(&["test", "-p", "minicontainer-runtime", "--locked"]),
+            Self::OciTests => Some(&["test", "-p", "minicontainer-oci", "--locked"]),
             Self::MinictrTests => Some(&["test", "-p", "minictr", "--locked"]),
             Self::XtaskTests => Some(&["test", "-p", "xtask", "--locked"]),
             Self::GuestExampleBuild => Some(&[
@@ -156,11 +169,13 @@ fn check_phases() -> Vec<Phase> {
         Phase::ClippyBundle,
         Phase::ClippyProtocol,
         Phase::ClippyRuntime,
+        Phase::ClippyOci,
         Phase::ClippyMinictr,
         Phase::ClippyXtask,
         Phase::BundleTests,
         Phase::ProtocolTests,
         Phase::RuntimeTests,
+        Phase::OciTests,
         Phase::MinictrTests,
         Phase::XtaskTests,
         Phase::FuzzSmoke,
@@ -494,11 +509,13 @@ mod tests {
                 Phase::ClippyBundle,
                 Phase::ClippyProtocol,
                 Phase::ClippyRuntime,
+                Phase::ClippyOci,
                 Phase::ClippyMinictr,
                 Phase::ClippyXtask,
                 Phase::BundleTests,
                 Phase::ProtocolTests,
                 Phase::RuntimeTests,
+                Phase::OciTests,
                 Phase::MinictrTests,
                 Phase::XtaskTests,
                 Phase::FuzzSmoke,
@@ -508,7 +525,7 @@ mod tests {
                 Phase::EndToEnd,
             ]
         );
-        assert_eq!(check_phases().len(), 18);
+        assert_eq!(check_phases().len(), 20);
     }
 
     #[test]
@@ -519,9 +536,11 @@ mod tests {
             .collect();
 
         assert_eq!(check_host_phases(), expected);
-        assert_eq!(check_host_phases().len(), 17);
+        assert_eq!(check_host_phases().len(), 19);
         assert!(check_host_phases().contains(&Phase::GuestExampleBuild));
         assert!(check_host_phases().contains(&Phase::GuestEchoBuild));
+        assert!(check_host_phases().contains(&Phase::ClippyOci));
+        assert!(check_host_phases().contains(&Phase::OciTests));
         assert!(!check_host_phases().contains(&Phase::EndToEnd));
     }
 
@@ -678,6 +697,19 @@ mod tests {
                 ],
             ),
             (
+                Phase::ClippyOci,
+                vec![
+                    "clippy",
+                    "-p",
+                    "minicontainer-oci",
+                    "--all-targets",
+                    "--locked",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
                 Phase::ClippyMinictr,
                 vec![
                     "clippy",
@@ -701,6 +733,10 @@ mod tests {
             (
                 Phase::RuntimeTests,
                 vec!["test", "-p", "minicontainer-runtime", "--locked"],
+            ),
+            (
+                Phase::OciTests,
+                vec!["test", "-p", "minicontainer-oci", "--locked"],
             ),
             (
                 Phase::MinictrTests,

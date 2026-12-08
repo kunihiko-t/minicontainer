@@ -8,7 +8,7 @@ notarizationは行わない。
 
 tagを打つ前に、`main`の先端で次のchecklistが全て成功していることを確認する。
 
-1. localで`cargo xtask setup`、`cargo xtask check-host`、`cargo xtask check`が成功する。`check`の18段階には、tracked file全体へのlocal pathとsecretの走査、固定seedのbounded fuzz smoke、全crateのtest、lockfileを使ったbuild、実QEMU E2Eが含まれる。E2Eはcli surface passと、反復・中断・強制終了後のcleanupを検証するstress節を含む。
+1. localで`cargo xtask setup`、`cargo xtask check-host`、`cargo xtask check`が成功する。`check`の20段階には、tracked file全体へのlocal pathとsecretの走査、固定seedのbounded fuzz smoke、全crateのtest、lockfileを使ったbuild、実QEMU E2Eが含まれる。E2Eはcli surface passと、反復・中断・強制終了後のcleanupを検証するstress節を含む。
 2. Ubuntu CIの`check`とmacOS CIの`check-host`が同じcommitで成功する。Ubuntu CIは配布archiveのsmoke、OCI interop、互換性fixtureの検証も実行するため、その成功も確認する。
 3. tag、Cargo package version、archive名のversionが一致する。
 4. [公開契約の監査表](public-contract.md)の記述が現行実装と一致し、契約を変える変更が検証根拠と表の更新を同じPRへ含んでいることを確認する。

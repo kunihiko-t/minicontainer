@@ -103,7 +103,7 @@ QEMUは固定引数のprocess groupで起動し、SIGINTとSIGTERMを転送す�
 
 - 対象guestはRISC-V 64のstatic ELFのみである。
 - 必要toolはRust 1.98.0、`riscv64gc-unknown-none-elf` target、QEMU 8.2.0以上、Gitである。
-- 継続検証の対象hostはUbuntu 24.04とApple Silicon搭載macOSであり、前者は`cargo xtask check`全18段階、後者は`check-host`の17段階をCIで通す。
+- 継続検証の対象hostはUbuntu 24.04とApple Silicon搭載macOSであり、前者は`cargo xtask check`全20段階、後者は`check-host`の19段階をCIで通す。
 - 実QEMU E2Eが動作するのは`qemu-system-riscv64`が利用できるhostだけである。macOS CIは実機検証を持たず、E2EはUbuntu CIと開発者のlocalで担保する。
 - その他のLinuxやWindows hostは検証対象外であり、動作は保証しない。
 
