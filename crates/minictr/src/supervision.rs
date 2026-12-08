@@ -13,6 +13,8 @@ use std::{
 const MONITOR: &str = "__minictr-supervise-v1";
 const CONTROL_LIMIT: usize = 4096;
 const POLL: Duration = Duration::from_millis(10);
+/// `logs --follow`が記録を読み直す間隔。
+const FOLLOW_POLL: Duration = Duration::from_millis(100);
 
 pub fn monitor_dispatch() -> Option<i32> {
     let mut args = std::env::args_os().skip(1);
@@ -562,7 +564,29 @@ pub fn record_prune(
 /// logの長さの一致も確かめる。未確定の記録はその時点までに保存したbyteを
 /// 出すだけで、実行の成否は表さない（状態は`status`が答える）。
 /// 二つのlogを読み切ってから書くため、読取失敗で出力が途中まで出ることはない。
+///
+/// `--follow`では`follow`が、監視役が書き込み得る間は増えた分を出し続ける。
 pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    if args.follow {
+        install_signal_handlers();
+        let followed = RunRecords::open(&args.store).and_then(|records| {
+            follow(
+                &records,
+                &args.id,
+                &CliInterrupts,
+                FOLLOW_POLL,
+                stdout,
+                stderr,
+            )
+        });
+        return match followed {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(stderr, "minictr: {e}");
+                RUNTIME_EXIT
+            }
+        };
+    }
     let saved = (|| -> io::Result<(Vec<u8>, Vec<u8>)> {
         let records = RunRecords::open(&args.store)?;
         records.observe(&args.id)?;
@@ -586,9 +610,62 @@ pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn W
     }
 }
 
+/// 記録のlogを、監視役が書き込み得る間は増えた分ずつ出し続ける。
+///
+/// 各周回は、監視役が書き込み得るかを先に判定してから二つのlogを読む。
+/// 書き込み得ないと判定した後に読んだlogには監視役が書いたbyteが全て入って
+/// いるので、その周回を出し終えたら終わる。確定済みの記録では`observe`が
+/// 保存長とlogの長さの一致を確かめるため、出したbyteの合計は`logs`と同じに
+/// なる。実行を止めるのは`stop`の役目であり、signalで中断しても実行は続く。
+/// 途中で読めなくなった場合、それまでに出したbyteはそのまま残る。
+fn follow(
+    records: &RunRecords,
+    id: &str,
+    interrupts: &dyn InterruptSource,
+    poll: Duration,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> io::Result<()> {
+    let (mut out, mut err) = (0, 0);
+    loop {
+        let writing = records.may_write(id)?;
+        records.observe(id)?;
+        out += copy_new(records, id, RecordStream::Stdout, out, stdout)?;
+        err += copy_new(records, id, RecordStream::Stderr, err, stderr)?;
+        if !writing {
+            return Ok(());
+        }
+        if interrupts.poll().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "logの追従を中断した。実行は継続する",
+            ));
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// logの`offset` byte目以降に増えた分を書き、書いたbyte数を返す。
+fn copy_new(
+    records: &RunRecords,
+    id: &str,
+    stream: RecordStream,
+    offset: usize,
+    sink: &mut dyn Write,
+) -> io::Result<usize> {
+    let bytes = records.read_log_from(id, stream, offset)?;
+    if !bytes.is_empty() {
+        sink.write_all(&bytes)?;
+        sink.flush()?;
+    }
+    Ok(bytes.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use minicontainer_runtime::RecordedRun;
+    use std::{cell::RefCell, rc::Rc};
 
     /// `logs`と`record`の検査用store。dropで丸ごと消す。
     struct LogStore(PathBuf);
@@ -602,6 +679,7 @@ mod tests {
         fn args(&self, id: &str) -> cli::ResolvedLogs {
             cli::ResolvedLogs {
                 id: id.into(),
+                follow: false,
                 store: self.0.clone(),
             }
         }
@@ -674,14 +752,132 @@ mod tests {
     fn logs_fail_without_output_when_the_record_cannot_be_read() {
         let store = LogStore::new("missing");
         RunRecords::open(&store.0).unwrap();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for follow in [false, true] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut args = store.args("r-1-2-3");
+            args.follow = follow;
 
+            assert_eq!(logs(&args, &mut out, &mut err), RUNTIME_EXIT);
+            assert!(out.is_empty());
+            assert!(err.starts_with(b"minictr: "), "{err:?}");
+        }
+    }
+
+    /// `follow`が書いた内容を周回の途中でも覗ける出力先。
+    #[derive(Clone, Default)]
+    struct Shared(Rc<RefCell<Vec<u8>>>);
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// `follow`が周回の終わりに問い合わせる中断源。問い合わせの度にそれまでの
+    /// 出力を控え、記録へ書き足し、二度目には書き足してから監視役の記録handle
+    /// を手放す。`interrupt`なら最初の問い合わせで中断を返す。
+    struct Script {
+        run: RefCell<Option<RecordedRun>>,
+        stdout: Shared,
+        stderr: Shared,
+        seen: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
+        interrupt: bool,
+    }
+    impl Script {
+        fn new(run: RecordedRun, interrupt: bool) -> Self {
+            Self {
+                run: RefCell::new(Some(run)),
+                stdout: Shared::default(),
+                stderr: Shared::default(),
+                seen: RefCell::new(Vec::new()),
+                interrupt,
+            }
+        }
+        fn follow(&self, records: &RunRecords, id: &str) -> io::Result<()> {
+            let (mut out, mut err) = (self.stdout.clone(), self.stderr.clone());
+            follow(records, id, self, Duration::ZERO, &mut out, &mut err)
+        }
+    }
+    impl InterruptSource for Script {
+        fn poll(&self) -> Option<SignalObservation> {
+            let seen = (
+                self.stdout.0.borrow().clone(),
+                self.stderr.0.borrow().clone(),
+            );
+            self.seen.borrow_mut().push(seen);
+            if self.interrupt {
+                return Some(SignalObservation {
+                    first: HostSignal::Interrupt,
+                    count: 1,
+                });
+            }
+            let mut slot = self.run.borrow_mut();
+            let run = slot
+                .as_mut()
+                .expect("follow continued after the supervisor stopped");
+            if self.seen.borrow().len() == 1 {
+                run.push(&SessionEvent::Stdout(b"bye\n".to_vec())).unwrap();
+                run.push(&SessionEvent::Stderr(b"done\n".to_vec())).unwrap();
+            } else {
+                // 監視役が止まる直前に書いたbyteも取りこぼさない。
+                run.push(&SessionEvent::Stdout(b"tail\n".to_vec())).unwrap();
+                *slot = None;
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn logs_follow_prints_new_output_until_the_supervisor_stops_writing() {
+        let store = LogStore::new("follow");
+        let records = RunRecords::open(&store.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let id = run.id().to_owned();
+        run.push(&SessionEvent::Stdout(b"hello\n".to_vec()))
+            .unwrap();
+        run.push(&SessionEvent::Stderr(b"warn\n".to_vec())).unwrap();
+        let script = Script::new(run, false);
+
+        // 周回ごとに増えた分だけを出し、監視役が止まった後の周回で読み切って終わる。
+        script.follow(&records, &id).unwrap();
         assert_eq!(
-            logs(&store.args("r-1-2-3"), &mut out, &mut err),
-            RUNTIME_EXIT
+            *script.seen.borrow(),
+            [
+                (b"hello\n".to_vec(), b"warn\n".to_vec()),
+                (b"hello\nbye\n".to_vec(), b"warn\ndone\n".to_vec()),
+            ]
         );
-        assert!(out.is_empty());
-        assert!(err.starts_with(b"minictr: "), "{err:?}");
+        assert_eq!(*script.stdout.0.borrow(), b"hello\nbye\ntail\n");
+        assert_eq!(*script.stderr.0.borrow(), b"warn\ndone\n");
+
+        // もう書き込まれない記録では、`logs`と同じ内容を出してすぐ終わる。
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut args = store.args(&id);
+        args.follow = true;
+        assert_eq!(logs(&args, &mut out, &mut err), 0);
+        assert_eq!(out, b"hello\nbye\ntail\n");
+        assert_eq!(err, b"warn\ndone\n");
+    }
+
+    #[test]
+    fn logs_follow_stops_on_a_signal_and_leaves_the_run_alone() {
+        let store = LogStore::new("follow-signal");
+        let records = RunRecords::open(&store.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let id = run.id().to_owned();
+        run.push(&SessionEvent::Stdout(b"hello\n".to_vec()))
+            .unwrap();
+        let script = Script::new(run, true);
+
+        let error = script.follow(&records, &id).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        // 中断までに出したbyteは残り、実行は続いている。
+        assert_eq!(*script.stdout.0.borrow(), b"hello\n");
+        assert!(script.stderr.0.borrow().is_empty());
+        assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Running);
     }
 
     #[test]

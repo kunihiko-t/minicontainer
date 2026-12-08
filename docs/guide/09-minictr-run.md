@@ -11,7 +11,7 @@ store形式の詳細は第4章、runのlifecycleは第8章を参照する。
 usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE
 usage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE
 usage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID
-usage: minictr logs [--store PATH] r-<pid>-<token>-<seq>
+usage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>
 usage: minictr record list [--store PATH]
 usage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>
 usage: minictr record prune [--store PATH] [--dry-run] [--force]
@@ -63,9 +63,9 @@ FILEは`--store`と同じくOS pathとして非UTF-8 byteを透過的に扱う�
 `run`の`--detach`は値を取らないflagであり、`--detach=値`の付与と重複指定は型付きerrorになる。
 `start`は`run`と同じresource optionとIMAGEを取り、`--detach`は受け付けない。
 `status`は記録IDを一つ取り、`--store`、`--timeout-ms`、値なしflagの`--wait`を一度ずつ指定できる。
-`logs`は`start`が返した記録ID（`r-<pid>-<token>-<seq>`）だけを一つ取り、`--store`を一度だけ指定できる。`i-<pid>`の形や`--timeout-ms`、`--wait`は型付きerrorになる。
+`logs`は`start`が返した記録ID（`r-<pid>-<token>-<seq>`）だけを一つ取り、`--store`と値なしflagの`--follow`を一度ずつ指定できる。`i-<pid>`の形や`--timeout-ms`、`--wait`、`--follow=値`は型付きerrorになる。
 `record list`はpositionalを取らず、`--store`だけを一度だけ指定できる。
-`record remove`は`logs`と同じく記録IDだけを一つ取り、`--store`を一度だけ指定できる。
+`record remove`は`logs`と同じく記録IDだけを一つ取り、`--store`を一度だけ指定できる。`--follow`は受け付けない。
 `record prune`は`image prune`と同じくpositionalを取らず、`--store`と値なしflagの`--dry-run`と`--force`だけを一度ずつ指定できる。`--dry-run`と`--force`の併用と、flagへの`=値`の付与は型付きerrorになる。
 `record`にsubcommandがない場合はcommand不足、未知のsubcommandは未知commandの型付きerrorになる。
 `stop`は`i-<pid>`の形のinstance idを一つ取り、`--store`と`--timeout-ms`を一度ずつ指定できる。

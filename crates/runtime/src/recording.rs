@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -306,14 +306,26 @@ impl RunRecords {
         self.root.join(format!("{REMOVING_PREFIX}{id}"))
     }
 
-    /// 記録を消してはいけない理由。`observe`は読めない生死をUnknownへ倒すが、
-    /// 削除は取り消せないので、生死を確かめられない監視役は生きている側へ倒す。
+    /// 記録を消してはいけない理由。監視役が書き込み得る記録は実行中として扱う。
     fn refusal(&self, id: &str) -> io::Result<Option<Removal>> {
         // 記録全体（確定済みならlogの長さも）を検証してから判定する。
         self.observe(id)?;
+        if self.may_write(id)? {
+            return Ok(Some(Removal::Running));
+        }
+        Ok(self.active_instance(id)?.map(Removal::LiveInstance))
+    }
+
+    /// 監視役がこの記録へまだ書き込み得るか。結果が確定した記録、handleを放棄
+    /// した記録、別bootの記録、監視役が消えた記録には、もう誰も書き込まない。
+    ///
+    /// `observe`は生死を確かめられない監視役をUnknownへ倒すが、ここでは書き込み
+    /// 得る側へ倒す。削除は取り消せず、logの追従は早く止めると残りを取りこぼす
+    /// ためである。snapshotだけを読み、記録全体の検証は`observe`に任せる。
+    pub fn may_write(&self, id: &str) -> io::Result<bool> {
         let root = self.directory(id)?;
         let snapshot = Snapshot::decode(&bounded_file(&root.join("snapshot"), MAX_RECORD)?)?;
-        let supervisor_may_write = snapshot.result.is_none()
+        Ok(snapshot.result.is_none()
             && !snapshot.abandoned
             && boot_identity()? == snapshot.boot
             && match probe_identity(snapshot.pid) {
@@ -324,11 +336,7 @@ impl RunRecords {
                 }
                 Probe::Transient => true,
                 Probe::Gone => false,
-            };
-        if supervisor_may_write {
-            return Ok(Some(Removal::Running));
-        }
-        Ok(self.active_instance(id)?.map(Removal::LiveInstance))
+            })
     }
 
     /// 旧state fileを解釈・変換せず、明示されたrun記録だけを読む。
@@ -420,6 +428,18 @@ impl RunRecords {
     /// 共有出力を上限付きで読む。firmware診断やtask別streamは提供しない。
     pub fn read_log(&self, id: &str, stream: RecordStream) -> io::Result<Vec<u8>> {
         bounded_file(&self.directory(id)?.join(stream.name()), MAX_LOG)
+    }
+
+    /// `read_log`と同じ検査をして、`offset` byte目以降だけを読む。logの追従が
+    /// 増えた分だけを出すために使う。logは追記しかされないので、`offset`より
+    /// 短いlogは壊れた記録として扱う。
+    pub fn read_log_from(
+        &self,
+        id: &str,
+        stream: RecordStream,
+        offset: usize,
+    ) -> io::Result<Vec<u8>> {
+        bounded_file_from(&self.directory(id)?.join(stream.name()), MAX_LOG, offset)
     }
 }
 
@@ -677,8 +697,18 @@ fn private_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 fn bounded_file(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
+    bounded_file_from(path, maximum, 0)
+}
+
+/// symlinkでない所有者専用の通常fileを、全体が`maximum` byte以下であることを
+/// 確かめながら`offset` byte目以降だけ読む。
+fn bounded_file_from(path: &Path, maximum: usize, offset: usize) -> io::Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > maximum as u64 {
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.len() > maximum as u64
+        || offset > maximum
+    {
         return Err(invalid());
     }
     private_metadata(&meta)?;
@@ -689,15 +719,17 @@ fn bounded_file(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    let mut file = options.open(path)?;
     let actual = file.metadata()?;
-    if !actual.is_file() {
+    if !actual.is_file() || actual.len() < offset as u64 {
         return Err(invalid());
     }
     private_metadata(&actual)?;
+    file.seek(SeekFrom::Start(offset as u64))?;
     let mut bytes = Vec::new();
-    file.take(maximum as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > maximum {
+    file.take((maximum - offset) as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if offset + bytes.len() > maximum {
         return Err(invalid());
     }
     Ok(bytes)
@@ -1120,6 +1152,35 @@ mod tests {
     }
 
     #[test]
+    fn logs_are_read_from_an_offset_and_never_shrink() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        run.push(&SessionEvent::Stdout(b"hello\n".to_vec()))
+            .unwrap();
+        let id = run.id().to_owned();
+        let tail = |offset| records.read_log_from(&id, RecordStream::Stdout, offset);
+        assert_eq!(tail(0).unwrap(), b"hello\n");
+        assert_eq!(tail(2).unwrap(), b"llo\n");
+        assert!(tail(6).unwrap().is_empty());
+        // logは追記しかされないので、既に読んだ位置より短いlogは壊れている。
+        assert!(tail(7).is_err());
+        assert!(tail(MAX_LOG + 1).is_err());
+        assert!(
+            records
+                .read_log_from(&id, RecordStream::Stderr, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(records.may_write(&id).unwrap());
+
+        // 確定した記録には監視役がもう書き込まない。
+        let done = finished(&records);
+        assert!(!records.may_write(&done).unwrap());
+        assert!(records.may_write("r-1-2-3").is_err());
+    }
+
+    #[test]
     fn list_names_only_canonical_records_in_order() {
         let temp = Temp::new();
         let records = RunRecords::open(&temp.0).unwrap();
@@ -1197,6 +1258,7 @@ mod tests {
         atomic_snapshot(&previous_boot.root, &previous_boot.snapshot).unwrap();
         for id in [lost, abandoned, previous_boot.id().to_owned()] {
             assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Unknown);
+            assert!(!records.may_write(&id).unwrap());
             assert_eq!(records.check_remove(&id).unwrap(), Removal::Removed);
             assert_eq!(records.remove(&id).unwrap(), Removal::Removed);
             assert!(records.observe(&id).is_err());
@@ -1209,6 +1271,7 @@ mod tests {
         let temp = Temp::new();
         let records = RunRecords::open(&temp.0).unwrap();
         let run = records.begin().unwrap();
+        assert!(records.may_write(run.id()).unwrap());
         assert_eq!(records.check_remove(run.id()).unwrap(), Removal::Running);
         assert_eq!(records.remove(run.id()).unwrap(), Removal::Running);
         assert_eq!(
@@ -1239,6 +1302,8 @@ mod tests {
         let id = linked.id().to_owned();
         drop(linked);
         assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Unknown);
+        // 監視役はもう書き込まないが、停止用リンクがあるので消さない。
+        assert!(!records.may_write(&id).unwrap());
         assert_eq!(
             records.check_remove(&id).unwrap(),
             Removal::LiveInstance(instance.clone())

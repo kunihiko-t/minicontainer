@@ -54,6 +54,8 @@ pub struct StatusArgs {
 pub struct LogsArgs {
     /// `start`が返した記録ID (`r-<pid>-<token>-<seq>`)。
     pub id: String,
+    /// `--follow`。監視役が書き込み得る間は増えた分を出し続ける。
+    pub follow: bool,
     /// `--store`の指定値。`None`なら環境とHOMEから解決する。
     pub store: Option<PathBuf>,
 }
@@ -351,6 +353,8 @@ pub struct ResolvedStop {
 pub struct ResolvedLogs {
     /// 表示する記録ID。
     pub id: String,
+    /// 監視役が書き込み得る間は追従するか。
+    pub follow: bool,
     /// bundle storeのroot。
     pub store: PathBuf,
 }
@@ -694,7 +698,7 @@ impl std::error::Error for CliError {}
 
 /// 公開command syntax。
 pub fn help() -> &'static str {
-    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
 }
 
 /// OS引数からcommandをparseする。
@@ -1223,13 +1227,14 @@ fn parse_status(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
 
 /// `logs`の引数をparseする。
 fn parse_logs(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
-    let (id, store) = parse_record_target(arguments, CliError::MissingLogsId)?;
-    Ok(Command::Logs(LogsArgs { id, store }))
+    let (id, store, follow) =
+        parse_record_target(arguments, Some("--follow"), CliError::MissingLogsId)?;
+    Ok(Command::Logs(LogsArgs { id, follow, store }))
 }
 
 /// `record remove`の引数をparseする。
 fn parse_record_remove(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
-    let (id, store) = parse_record_target(arguments, CliError::MissingRemoveId)?;
+    let (id, store, _) = parse_record_target(arguments, None, CliError::MissingRemoveId)?;
     Ok(Command::Record(RecordCommand::Remove(RecordRemoveArgs {
         id,
         store,
@@ -1246,16 +1251,19 @@ fn parse_record_prune(arguments: impl IntoIterator<Item = OsString>) -> Result<C
     })))
 }
 
-/// 記録IDを一つ取るcommandの引数をparseし、`(記録ID, --store)`を返す。
-/// `--store`は記録IDの前後どこに置いてもよい。対象は`start`の保存記録だけ
+/// 記録IDを一つ取るcommandの引数をparseし、`(記録ID, --store, flag)`を返す。
+/// `--store`と`flag`は記録IDの前後どこに置いてもよい。`flag`は値を取らない
+/// optionで、受け付けるcommandだけが名前を渡す。対象は`start`の保存記録だけ
 /// なので、`i-<pid>`や期限は受け付けず、記録IDはstoreを引く前にcanonicalな
 /// 形だけへ絞る。記録IDがなければ`missing`を返す。
 fn parse_record_target(
     arguments: impl IntoIterator<Item = OsString>,
+    flag: Option<&'static str>,
     missing: CliError,
-) -> Result<(String, Option<PathBuf>), CliError> {
+) -> Result<(String, Option<PathBuf>, bool), CliError> {
     let mut id: Option<String> = None;
     let mut store: Option<PathBuf> = None;
+    let mut flagged = false;
 
     let mut rest = arguments.into_iter();
     while let Some(argument) = rest.next() {
@@ -1265,6 +1273,16 @@ fn parse_record_target(
                 Some((name, value)) => (name.to_owned(), Some(OsString::from(value))),
                 None => (text, None),
             };
+            if let Some(flag) = flag.filter(|flag| *flag == name) {
+                if inline_value.is_some() {
+                    return Err(CliError::UnexpectedValue(flag));
+                }
+                if flagged {
+                    return Err(CliError::DuplicateOption(flag));
+                }
+                flagged = true;
+                continue;
+            }
             match name.as_str() {
                 "--store" => {
                     if store.is_some() {
@@ -1292,7 +1310,7 @@ fn parse_record_target(
     if !is_record_id(&id) {
         return Err(CliError::InvalidRecordId(id));
     }
-    Ok((id, store))
+    Ok((id, store, flagged))
 }
 
 /// 停止構文を再利用し、記録IDだけは構造を保ったまま受理する。
@@ -1933,6 +1951,7 @@ pub fn resolve_logs(args: &LogsArgs, env: &dyn Environ) -> Result<ResolvedLogs, 
     };
     Ok(ResolvedLogs {
         id: args.id.clone(),
+        follow: args.follow,
         store,
     })
 }
@@ -3016,7 +3035,7 @@ mod tests {
     fn help_names_the_public_run_syntax() {
         assert_eq!(
             help(),
-            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
         );
     }
 
@@ -4757,20 +4776,29 @@ mod supervision_tests {
 
     #[test]
     fn logs_takes_one_record_id_and_an_optional_store() {
-        let expected = |store: Option<&str>| {
+        let expected = |store: Option<&str>, follow: bool| {
             Ok(Command::Logs(LogsArgs {
                 id: "r-12-34-0".into(),
+                follow,
                 store: store.map(PathBuf::from),
             }))
         };
-        assert_eq!(parse(&["logs", "r-12-34-0"]), expected(None));
+        assert_eq!(parse(&["logs", "r-12-34-0"]), expected(None, false));
         assert_eq!(
             parse(&["logs", "--store", "/data/store", "r-12-34-0"]),
-            expected(Some("/data/store"))
+            expected(Some("/data/store"), false)
         );
         assert_eq!(
             parse(&["logs", "r-12-34-0", "--store=/data/store"]),
-            expected(Some("/data/store"))
+            expected(Some("/data/store"), false)
+        );
+        assert_eq!(
+            parse(&["logs", "--follow", "r-12-34-0"]),
+            expected(None, true)
+        );
+        assert_eq!(
+            parse(&["logs", "r-12-34-0", "--store", "/data/store", "--follow"]),
+            expected(Some("/data/store"), true)
         );
     }
 
@@ -4803,13 +4831,21 @@ mod supervision_tests {
             parse(&["logs", "r-1-2-3", "--store"]),
             Err(CliError::MissingValue("--store"))
         );
-        for option in ["--timeout-ms", "--wait", "--follow"] {
+        for option in ["--timeout-ms", "--wait", "--tail", "-f"] {
             assert_eq!(
                 parse(&["logs", option, "r-1-2-3"]),
                 Err(CliError::UnknownOption(option.into())),
                 "{option}"
             );
         }
+        assert_eq!(
+            parse(&["logs", "--follow", "r-1-2-3", "--follow"]),
+            Err(CliError::DuplicateOption("--follow"))
+        );
+        assert_eq!(
+            parse(&["logs", "--follow=yes", "r-1-2-3"]),
+            Err(CliError::UnexpectedValue("--follow"))
+        );
     }
 
     #[test]
@@ -4828,12 +4864,14 @@ mod supervision_tests {
         }
         let args = |store: Option<&str>| LogsArgs {
             id: "r-1-2-3".into(),
+            follow: true,
             store: store.map(PathBuf::from),
         };
         assert_eq!(
             resolve_logs(&args(Some("/flag/store")), &Env),
             Ok(ResolvedLogs {
                 id: "r-1-2-3".into(),
+                follow: true,
                 store: PathBuf::from("/flag/store"),
             })
         );
@@ -4937,10 +4975,13 @@ mod supervision_tests {
             parse(&["record", "remove", "r-1-2-3", "r-1-2-4"]),
             Err(CliError::UnexpectedArgument("r-1-2-4".into()))
         );
-        assert_eq!(
-            parse(&["record", "remove", "--force", "r-1-2-3"]),
-            Err(CliError::UnknownOption("--force".into()))
-        );
+        for option in ["--force", "--follow"] {
+            assert_eq!(
+                parse(&["record", "remove", option, "r-1-2-3"]),
+                Err(CliError::UnknownOption(option.into())),
+                "{option}"
+            );
+        }
     }
 
     #[test]
