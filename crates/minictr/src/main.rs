@@ -29,7 +29,7 @@ use cli::{
     ResolvedPrune, ResolvedPs, ResolvedPullOci, ResolvedRemove, ResolvedRun, ResolvedStop, VERSION,
     help, parse_os, resolve, resolve_build, resolve_build_multi, resolve_doctor, resolve_export,
     resolve_export_oci, resolve_import, resolve_import_oci, resolve_inspect, resolve_list,
-    resolve_prune, resolve_ps, resolve_pull_oci, resolve_remove, resolve_stop,
+    resolve_logs, resolve_prune, resolve_ps, resolve_pull_oci, resolve_remove, resolve_stop,
 };
 
 /// usage errorのprocess終了code。
@@ -96,6 +96,13 @@ pub fn real_main(
         },
         Command::Status(args) => match resolve_stop(&args.query, env) {
             Ok(resolved) => supervision::status(&resolved, args.wait, stdout, stderr),
+            Err(error) => {
+                let _ = writeln!(stderr, "minictr: {error}");
+                USAGE_EXIT
+            }
+        },
+        Command::Logs(args) => match resolve_logs(&args, env) {
+            Ok(resolved) => supervision::logs(&resolved, stdout, stderr),
             Err(error) => {
                 let _ = writeln!(stderr, "minictr: {error}");
                 USAGE_EXIT

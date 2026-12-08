@@ -1,6 +1,6 @@
 //! v1監視起動と保存結果への再接続。従来のdetachとは独立した経路。
 use super::*;
-use minicontainer_runtime::{RecordedExit, RecordedObservation, RunRecords};
+use minicontainer_runtime::{RecordStream, RecordedExit, RecordedObservation, RunRecords};
 use std::{
     os::fd::AsRawFd,
     os::unix::process::CommandExt,
@@ -402,9 +402,92 @@ pub fn status(
     }
 }
 
+/// 監視記録の共有stdout/stderr logを、hostのstdoutとstderrへそれぞれ出す。
+///
+/// 記録の検証は`status`と同じ`observe`が行い、確定済みの記録では保存長と
+/// logの長さの一致も確かめる。未確定の記録はその時点までに保存したbyteを
+/// 出すだけで、実行の成否は表さない（状態は`status`が答える）。
+/// 二つのlogを読み切ってから書くため、読取失敗で出力が途中まで出ることはない。
+pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let saved = (|| -> io::Result<(Vec<u8>, Vec<u8>)> {
+        let records = RunRecords::open(&args.store)?;
+        records.observe(&args.id)?;
+        Ok((
+            records.read_log(&args.id, RecordStream::Stdout)?,
+            records.read_log(&args.id, RecordStream::Stderr)?,
+        ))
+    })();
+    let written = saved.and_then(|(out, err)| {
+        stdout.write_all(&out)?;
+        stdout.flush()?;
+        stderr.write_all(&err)?;
+        stderr.flush()
+    });
+    match written {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(stderr, "minictr: {e}");
+            RUNTIME_EXIT
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `logs`の検査用store。dropで丸ごと消す。
+    struct LogStore(PathBuf);
+    impl LogStore {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("minictr-logs-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            Self(root)
+        }
+        fn args(&self, id: &str) -> cli::ResolvedLogs {
+            cli::ResolvedLogs {
+                id: id.into(),
+                store: self.0.clone(),
+            }
+        }
+    }
+    impl Drop for LogStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn logs_split_saved_output_back_onto_stdout_and_stderr() {
+        let store = LogStore::new("saved");
+        let mut run = RunRecords::open(&store.0).unwrap().begin().unwrap();
+        run.push(&SessionEvent::Stdout(b"hello\n".to_vec()))
+            .unwrap();
+        run.push(&SessionEvent::Stderr(b"warn\n".to_vec())).unwrap();
+        run.push(&SessionEvent::Stdout(b"bye\n".to_vec())).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+
+        // 監視役が生きている未確定の記録でも、保存済みのbyteをそのまま出す。
+        assert_eq!(logs(&store.args(run.id()), &mut out, &mut err), 0);
+        assert_eq!(out, b"hello\nbye\n");
+        assert_eq!(err, b"warn\n");
+    }
+
+    #[test]
+    fn logs_fail_without_output_when_the_record_cannot_be_read() {
+        let store = LogStore::new("missing");
+        RunRecords::open(&store.0).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+
+        assert_eq!(
+            logs(&store.args("r-1-2-3"), &mut out, &mut err),
+            RUNTIME_EXIT
+        );
+        assert!(out.is_empty());
+        assert!(err.starts_with(b"minictr: "), "{err:?}");
+    }
+
     #[test]
     fn ready_written_between_would_block_and_exit_is_drained() {
         struct Pipe {
