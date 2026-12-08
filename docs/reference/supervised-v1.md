@@ -35,8 +35,27 @@ logは利用者が `logs` を明示したときだけ表示し、`start` や `st
 minictr stop --store /path/to/store i-12345
 ```
 
+保存記録は明示的に消すまで `results/` に残る。`minictr record list` は記録を一覧し、`minictr record remove` は一つの記録を削除する。
+
+```sh
+minictr record list --store /path/to/store
+minictr record remove --store /path/to/store "$id"
+```
+
+`record list` はheader行 `RECORD STATE CODE INSTANCE` に続けて、記録IDの文字列順（開始順ではない）に1記録1行のtab区切りを出して0で終わる。
+STATE・CODE・INSTANCEは `status` と同じ判定で、読めない記録は `corrupt`、削除が途中で止まった記録は `removing` とし、残りの列を `-` にする。
+一覧の途中で削除された記録は出さない。`results/` 自体を読めない場合は標準出力へ何も出さずに125で終わる。
+
+`record remove` は削除した記録を `<記録ID> removed` と一行出して0で終わる。
+消すのはexited・failedの記録と、監視役を失ったunknownの記録だけである。
+runningの記録は消さず、監視役の生死を確かめられない記録もrunningと同じに扱う。
+INSTANCE列に `i-<pid>` が出る記録は、消すと停止対象を辿れなくなるため消さず、先に `stop` で回収させる。
+これらの拒否と、記録の欠落・破損・symlink・他owner・公開permissionは標準出力へ何も出さずに125、`i-<pid>` やIDの構文不正は2で終わる。
+削除は記録directoryを `results/.removing-<記録ID>` へrenameしてIDから外してから中身を消す。
+途中で止まった削除は `record list` に `removing` として出て、同じIDの `record remove` が残りを消して完了させる。
+
 従来の `minictr run --detach` とps/stopの振る舞いは変更しない。従来の `i-<pid>` に対するstatusはunknownであり、staleを終了code0へ変換しない。
 
 監視役は通常のユーザーprocessで、サービス登録や追加権限を必要としない。起動前のsignalや期限切れは監視役へSIGTERMを送り、既存runtimeによる回収を待つ。SIGKILL・host再起動などで監視役が失われた場合、自動QEMU回収は保証しない。unknownと記録されたINSTANCE、または既存psを確認し、stopで残るstate/payloadを回収する。記録の破損・symlink・他owner・公開permissionは読取失敗として扱う。
 
-内部の保存基盤は [run-recording.md](run-recording.md) を参照。`results/<id>/instance` は起動時の完全stateを保存するowner専用のQEMU関連sidecarで、既存snapshot形式は変更しない。共有logの合計上限は1 MiBで、`logs` も同じ上限で読む。保存記録の自動削除機能はまだない。
+内部の保存基盤は [run-recording.md](run-recording.md) を参照。`results/<id>/instance` は起動時の完全stateを保存するowner専用のQEMU関連sidecarで、既存snapshot形式は変更しない。共有logの合計上限は1 MiBで、`logs` も同じ上限で読む。保存記録は `record remove` で明示的に削除し、保持期間による自動削除はまだない。

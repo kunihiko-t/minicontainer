@@ -1,6 +1,8 @@
 //! v1監視起動と保存結果への再接続。従来のdetachとは独立した経路。
 use super::*;
-use minicontainer_runtime::{RecordStream, RecordedExit, RecordedObservation, RunRecords};
+use minicontainer_runtime::{
+    RecordEntry, RecordStream, RecordedExit, RecordedObservation, Removal, RunRecords,
+};
 use std::{
     os::fd::AsRawFd,
     os::unix::process::CommandExt,
@@ -360,24 +362,18 @@ pub fn status(
             let instance = records
                 .active_instance(&args.id)?
                 .unwrap_or_else(|| "-".into());
-            let (state, code, exit) = match observation {
-                RecordedObservation::Running => ("running", "-".into(), 0),
-                RecordedObservation::Unknown => ("unknown", "-".into(), RUNTIME_EXIT),
-                RecordedObservation::Finished(RecordedExit::Guest { code, .. }) => (
-                    "exited",
-                    code.to_string(),
-                    if wait {
-                        i32::try_from(code)
-                            .ok()
-                            .filter(|c| *c <= 255)
-                            .unwrap_or(RUNTIME_EXIT)
-                    } else {
-                        0
-                    },
-                ),
-                RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => {
-                    ("failed", RUNTIME_EXIT.to_string(), RUNTIME_EXIT)
+            let (state, code) = columns(&observation);
+            let exit = match observation {
+                RecordedObservation::Running => 0,
+                RecordedObservation::Finished(RecordedExit::Guest { code, .. }) if wait => {
+                    i32::try_from(code)
+                        .ok()
+                        .filter(|c| *c <= 255)
+                        .unwrap_or(RUNTIME_EXIT)
                 }
+                RecordedObservation::Finished(RecordedExit::Guest { .. }) => 0,
+                RecordedObservation::Unknown
+                | RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => RUNTIME_EXIT,
             };
             if !wait || state != "running" {
                 writeln!(stdout, "{state}\t{code}\t{instance}")?;
@@ -395,6 +391,105 @@ pub fn status(
     })();
     match result {
         Ok(code) => code,
+        Err(e) => {
+            let _ = writeln!(stderr, "minictr: {e}");
+            RUNTIME_EXIT
+        }
+    }
+}
+
+/// 記録の`STATE`列と`CODE`列。`status`と`record list`が同じ判定を使う。
+fn columns(observation: &RecordedObservation) -> (&'static str, String) {
+    match observation {
+        RecordedObservation::Running => ("running", "-".into()),
+        RecordedObservation::Unknown => ("unknown", "-".into()),
+        RecordedObservation::Finished(RecordedExit::Guest { code, .. }) => {
+            ("exited", code.to_string())
+        }
+        RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => {
+            ("failed", RUNTIME_EXIT.to_string())
+        }
+    }
+}
+
+/// storeの監視記録を`RECORD STATE CODE INSTANCE`の表で一覧する。
+///
+/// 各行の判定は`status`と同じである。読めない記録は`corrupt`、削除が途中で
+/// 止まった記録は`removing`として出して一覧を続け、一覧の途中で削除された
+/// 記録は出さない。表を組み立て終えてから書くため、`results/`を読めないとき
+/// に表が途中まで出ることはない。
+pub fn record_list(
+    args: &cli::ResolvedRecordList,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let table = (|| -> io::Result<String> {
+        let records = RunRecords::open(&args.store)?;
+        let mut table = String::from("RECORD\tSTATE\tCODE\tINSTANCE\n");
+        for entry in records.list()? {
+            let row = match &entry {
+                RecordEntry::Record(id) => {
+                    let observed = records
+                        .observe(id)
+                        .and_then(|observation| Ok((observation, records.active_instance(id)?)));
+                    match observed {
+                        Ok((observation, instance)) => {
+                            let (state, code) = columns(&observation);
+                            let instance = instance.unwrap_or_else(|| "-".into());
+                            format!("{id}\t{state}\t{code}\t{instance}")
+                        }
+                        Err(_) if !records.contains(id) => continue,
+                        Err(_) => format!("{id}\tcorrupt\t-\t-"),
+                    }
+                }
+                RecordEntry::Removing(id) => format!("{id}\tremoving\t-\t-"),
+            };
+            table.push_str(&row);
+            table.push('\n');
+        }
+        Ok(table)
+    })();
+    let written = table.and_then(|table| {
+        stdout.write_all(table.as_bytes())?;
+        stdout.flush()
+    });
+    match written {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = writeln!(stderr, "minictr: {e}");
+            RUNTIME_EXIT
+        }
+    }
+}
+
+/// 監視記録を削除し、標準出力へ`<記録ID> removed`を一行出す。
+///
+/// 実行中の記録、QEMUへの停止用リンクが有効な記録、壊れた記録は消さずに
+/// 125で終わる。削除が途中で止まった記録は、同じIDの指定で削除を終える。
+pub fn record_remove(
+    args: &cli::ResolvedRecordRemove,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let removed = (|| -> io::Result<()> {
+        let records = RunRecords::open(&args.store)?;
+        match records.remove(&args.id)? {
+            Removal::Removed => {
+                writeln!(stdout, "{} removed", args.id)?;
+                stdout.flush()
+            }
+            Removal::Running => Err(io::Error::other(format!(
+                "記録{}は実行中のため削除しない（`status --wait`で終了を待つか、instanceを`stop`で止める）",
+                args.id
+            ))),
+            Removal::LiveInstance(instance) => Err(io::Error::other(format!(
+                "記録{}は動作中のinstance {instance}を指すため削除しない（先に`stop`で回収する）",
+                args.id
+            ))),
+        }
+    })();
+    match removed {
+        Ok(()) => 0,
         Err(e) => {
             let _ = writeln!(stderr, "minictr: {e}");
             RUNTIME_EXIT
@@ -436,7 +531,7 @@ pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn W
 mod tests {
     use super::*;
 
-    /// `logs`の検査用store。dropで丸ごと消す。
+    /// `logs`と`record`の検査用store。dropで丸ごと消す。
     struct LogStore(PathBuf);
     impl LogStore {
         fn new(name: &str) -> Self {
@@ -450,6 +545,31 @@ mod tests {
                 id: id.into(),
                 store: self.0.clone(),
             }
+        }
+        /// `record list`の表を出し、終了codeと標準出力を返す。
+        fn list(&self) -> (i32, String) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = record_list(
+                &cli::ResolvedRecordList {
+                    store: self.0.clone(),
+                },
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8(out).unwrap())
+        }
+        /// `record remove`を実行し、終了code、標準出力、標準エラー出力を返す。
+        fn remove(&self, id: &str) -> (i32, Vec<u8>, Vec<u8>) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = record_remove(
+                &cli::ResolvedRecordRemove {
+                    id: id.into(),
+                    store: self.0.clone(),
+                },
+                &mut out,
+                &mut err,
+            );
+            (code, out, err)
         }
     }
     impl Drop for LogStore {
@@ -486,6 +606,60 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(err.starts_with(b"minictr: "), "{err:?}");
+    }
+
+    #[test]
+    fn record_list_shows_status_columns_and_marks_unreadable_records() {
+        let store = LogStore::new("list");
+        let records = RunRecords::open(&store.0).unwrap();
+        assert_eq!(store.list(), (0, "RECORD\tSTATE\tCODE\tINSTANCE\n".into()));
+
+        let running = records.begin().unwrap();
+        let abandoned = records.begin().unwrap().id().to_owned();
+        let broken = records.begin().unwrap().id().to_owned();
+        let results = store.0.join("results");
+        std::fs::write(results.join(&broken).join("snapshot"), b"broken").unwrap();
+        std::fs::create_dir(results.join("notes")).unwrap();
+        std::fs::create_dir(results.join(".removing-r-1-2-3")).unwrap();
+        let mut rows = [
+            format!("{}\trunning\t-\t-", running.id()),
+            format!("{abandoned}\tunknown\t-\t-"),
+            format!("{broken}\tcorrupt\t-\t-"),
+            "r-1-2-3\tremoving\t-\t-".to_owned(),
+        ];
+        rows.sort();
+        let (code, table) = store.list();
+        assert_eq!(code, 0);
+        assert_eq!(
+            table,
+            format!("RECORD\tSTATE\tCODE\tINSTANCE\n{}\n", rows.join("\n"))
+        );
+    }
+
+    #[test]
+    fn record_remove_keeps_running_records_and_removes_settled_ones() {
+        let store = LogStore::new("remove");
+        let records = RunRecords::open(&store.0).unwrap();
+        let run = records.begin().unwrap();
+        let id = run.id().to_owned();
+
+        let (code, out, err) = store.remove(&id);
+        assert_eq!(code, RUNTIME_EXIT);
+        assert!(out.is_empty());
+        assert!(err.starts_with(b"minictr: "), "{err:?}");
+        assert!(store.0.join("results").join(&id).is_dir());
+
+        // handleを放棄した記録は監視役が書き込まないので消せる。
+        drop(run);
+        let (code, out, err) = store.remove(&id);
+        assert_eq!((code, out), (0, format!("{id} removed\n").into_bytes()));
+        assert!(err.is_empty());
+        assert_eq!(store.list(), (0, "RECORD\tSTATE\tCODE\tINSTANCE\n".into()));
+
+        // 既に無い記録の削除は読取失敗として扱う。
+        let (code, out, _) = store.remove(&id);
+        assert_eq!(code, RUNTIME_EXIT);
+        assert!(out.is_empty());
     }
 
     #[test]
