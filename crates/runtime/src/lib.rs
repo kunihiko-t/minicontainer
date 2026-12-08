@@ -24,7 +24,8 @@ pub use process::{
     ProcessBackend, ProcessControl, ProcessError, ProcessEvent, ProcessStatus, SystemProcessBackend,
 };
 pub use recording::{
-    RecordStream, RecordedExit, RecordedObservation, RecordedRun, RecordingFailure, RunRecords,
+    RecordEntry, RecordStream, RecordedExit, RecordedObservation, RecordedRun, RecordingFailure,
+    Removal, RunRecords,
 };
 pub use session::{RunOutcome, Session, SessionError, SessionEvent};
 pub use stop::{StopError, StopOutcome, StopReport};

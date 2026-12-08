@@ -699,7 +699,7 @@ fn run_revision_e2e(
     run_supervised_startup_failures(&minictr)?;
     run_supervised_cli(&minictr, &kernel, workspace)?;
     log(
-        "e2e: 監視CLIの再接続・保存logの表示・短命guest・timeout・stop競合・signal・監視役喪失と手動回収成功",
+        "e2e: 監視CLIの再接続・保存logの表示・記録の一覧と削除・短命guest・timeout・stop競合・signal・監視役喪失と手動回収成功",
     );
     run_recorded_foundation(&minictr, &kernel)?;
     log("e2e: 監視記録の正常終了・timeout・stop競合、再読取とcleanup成功");
@@ -852,6 +852,11 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
             values.extend(extra.iter().map(OsString::from));
             values
         };
+        let record = |subcommand: &str, extra: &[&str]| -> Vec<OsString> {
+            let mut values = vec![OsString::from("record")];
+            values.extend(args(subcommand, extra));
+            values
+        };
         let mut start = args(
             "start",
             &[
@@ -923,6 +928,28 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 if instance_logs.status.code() != Some(2) || !instance_logs.stdout.is_empty() {
                     return Err(problem("logsがinstance idを受理した".into()));
                 }
+                let listed =
+                    run_with_timeout(minictr, &record("list", &[]), None, &[], COMMAND_TIMEOUT)?;
+                if listed.status.code() != Some(0)
+                    || listed.stdout
+                        != format!("RECORD\tSTATE\tCODE\tINSTANCE\n{id}\trunning\t-\t{instance}\n")
+                            .into_bytes()
+                {
+                    return Err(problem(format!("実行中の記録の一覧が不正: {listed:?}")));
+                }
+                let kept = run_with_timeout(
+                    minictr,
+                    &record("remove", &[&id]),
+                    None,
+                    &[],
+                    COMMAND_TIMEOUT,
+                )?;
+                if kept.status.code() != Some(125)
+                    || !kept.stdout.is_empty()
+                    || !root.join("results").join(&id).is_dir()
+                {
+                    return Err(problem(format!("実行中の記録を削除した: {kept:?}")));
+                }
             }
             match case {
                 "stop" => {
@@ -949,6 +976,21 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                             return Err(problem("監視役喪失をunknownにできない".into()));
                         }
                         thread::sleep(Duration::from_millis(10));
+                    }
+                    let kept = run_with_timeout(
+                        minictr,
+                        &record("remove", &[&id]),
+                        None,
+                        &[],
+                        COMMAND_TIMEOUT,
+                    )?;
+                    if kept.status.code() != Some(125)
+                        || !kept.stdout.is_empty()
+                        || !root.join("results").join(&id).is_dir()
+                    {
+                        return Err(problem(format!(
+                            "停止用リンクのある記録を削除した: {kept:?}"
+                        )));
                     }
                     run_checked(
                         minictr,
@@ -1024,6 +1066,41 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 .is_empty()
             {
                 return Err(problem("stateが残留".into()));
+            }
+            let mut table = format!("RECORD\tSTATE\tCODE\tINSTANCE\n{id}\t").into_bytes();
+            table.extend_from_slice(expected);
+            table.extend_from_slice(b"-\n");
+            let listed =
+                run_with_timeout(minictr, &record("list", &[]), None, &[], COMMAND_TIMEOUT)?;
+            if listed.status.code() != Some(0) || listed.stdout != table {
+                return Err(problem(format!("{case}: 記録の一覧が不正: {listed:?}")));
+            }
+            let removed = run_with_timeout(
+                minictr,
+                &record("remove", &[&id]),
+                None,
+                &[],
+                COMMAND_TIMEOUT,
+            )?;
+            if removed.status.code() != Some(0)
+                || removed.stdout != format!("{id} removed\n").into_bytes()
+            {
+                return Err(problem(format!("{case}: 記録を削除できない: {removed:?}")));
+            }
+            let gone = inspect(false, "1000")?;
+            let listed =
+                run_with_timeout(minictr, &record("list", &[]), None, &[], COMMAND_TIMEOUT)?;
+            let left = std::fs::read_dir(root.join("results"))
+                .map_err(|e| problem(e.to_string()))?
+                .count();
+            if gone.status.code() != Some(125)
+                || !gone.stdout.is_empty()
+                || listed.stdout != b"RECORD\tSTATE\tCODE\tINSTANCE\n"
+                || left != 0
+            {
+                return Err(problem(format!(
+                    "{case}: 削除後に記録が残る: {gone:?} {listed:?} {left}"
+                )));
             }
             Ok(())
         })();

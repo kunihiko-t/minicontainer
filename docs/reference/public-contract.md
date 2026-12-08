@@ -139,3 +139,11 @@ READMEとguideに記した`minictr` commandは、次の2経路で実行可能性
 exitedとfailedの記録は保存長との一致を確かめてから出し、runningとunknownはその時点までの保存分を出す。
 読取失敗は標準出力へ何も出さずに125、`i-<pid>` やIDの構文不正は2で終わる。二つのstreamの前後関係は保証しない。
 検証根拠は unit test（`logs_split_saved_output_back_onto_stdout_and_stderr`、`logs_fail_without_output_when_the_record_cannot_be_read`、`logs_rejects_other_ids_and_options_before_touching_the_store`）と、通常実QEMU E2E（正常終了とecho終了後の出力一致、実行中の記録の0、instance idの拒否）である。詳細は [監視起動の契約](supervised-v1.md) にある。
+
+## 保存記録の一覧と削除
+
+`minictr record list` は監視記録をheader行 `RECORD STATE CODE INSTANCE` に続けて記録IDの文字列順に出し、0で終わる。各行の判定は `status` と同じで、読めない記録は `corrupt`、削除が途中で止まった記録は `removing` と出す。
+`minictr record remove` はexited・failed・監視役を失ったunknownの記録だけを削除し、`<記録ID> removed` を出して0で終わる。
+runningの記録（監視役の生死を確かめられない場合を含む）と、INSTANCE列に停止用リンクが出る記録は消さずに125で終わる。読取失敗も125、`i-<pid>` やIDの構文不正は2で終わる。
+削除はrenameで記録をIDから外してから中身を消すため、途中で止まった削除は `removing` として見え、同じIDの `record remove` で完了する。保持期間による自動削除は保証しない。
+検証根拠は unit test（`running_records_and_live_instance_links_are_kept`、`records_without_a_live_supervisor_are_removed`、`finished_records_are_removed_and_an_interrupted_removal_finishes_on_retry`、`corrupt_records_bad_ids_and_symlinks_are_not_removed`、`record_list_shows_status_columns_and_marks_unreadable_records`、`record_remove_keeps_running_records_and_removes_settled_ones`、`record_remove_takes_one_canonical_record_id`）と、通常実QEMU E2E（実行中と停止用リンクのある記録の拒否、各終了経路の一覧と削除、削除後の `status` の125と空の `results/`）である。詳細は [監視起動の契約](supervised-v1.md) にある。

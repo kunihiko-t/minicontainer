@@ -1,7 +1,7 @@
 # 監視と永続結果の内部基盤
 
 `minicontainer-runtime::RunRecords`は、呼び出しprocessがQEMUを所有して監視するopt-in APIである。
-新しい公開CLI command、daemon登録、v2 detachedはまだ提供しない。
+この基盤を使う公開CLIは[監視起動と再接続](supervised-v1.md)の`start`・`status`・`logs`・`record`であり、daemon登録とv2 detachedはまだ提供しない。
 既存のforeground、v1 detached、state v1、`ps`と`stop`の意味を変更しない。
 Rust crate API自体は[公開互換性保証](compatibility.md)の対象外である。
 
@@ -28,7 +28,11 @@ guest終了は`Guest`、timeout・protocol・QEMU・cleanupの失敗は`HostFail
 最終保存に失敗した場合は、保存errorとruntimeの主結果を両方返す。
 監視役喪失や電源断で確定記録がない場合、UARTに終了通知があっても成功を推測しない。
 
-共有logと確定結果はQEMU/payloadの回収後も残す。結果の自動削除・保持期間・公開CLIのwait規則は次段で定める。
+共有logと確定結果はQEMU/payloadの回収後も残し、`remove`で明示したときだけ消す。保持期間による自動削除はまだない。
+`list`は`results/`の記録名だけを返し、内容の検査は`observe`に任せる。
+`remove`は確定済みの記録と監視役を失った記録だけを消す。監視役が生きている記録と、生死を確かめられない記録（exec途中の一時的な読取失敗）は消さない。
+`observe`はこの読取失敗をUnknownへ倒すが、削除は取り消せないので逆側へ倒す。停止用リンクが有効な記録も消さず、先に`stop`させる。
+検査を通った記録directoryは`.removing-<id>`へrenameしてIDから外してから中身を消し、途中で止まった削除は同じIDの`remove`が完了させる。
 既存`stop`は`run/`とpayloadを扱い、この独立した`results/`を削除しない。
 stopとruntime cleanupが競合した場合も、cleanup errorを隠さずHostFailureとして保存する。
 監視process自身の強制終了時に孤児QEMUを自動回収する保証はまだない。既存state v1と`stop`で回収する。

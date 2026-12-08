@@ -24,12 +24,13 @@ use minicontainer_runtime::{
 };
 
 use cli::{
-    Command, Environ, ImageCommand, RealEnv, ResolvedBuild, ResolvedDoctor, ResolvedExport,
-    ResolvedExportOci, ResolvedImport, ResolvedImportOci, ResolvedInspect, ResolvedList,
-    ResolvedPrune, ResolvedPs, ResolvedPullOci, ResolvedRemove, ResolvedRun, ResolvedStop, VERSION,
-    help, parse_os, resolve, resolve_build, resolve_build_multi, resolve_doctor, resolve_export,
-    resolve_export_oci, resolve_import, resolve_import_oci, resolve_inspect, resolve_list,
-    resolve_logs, resolve_prune, resolve_ps, resolve_pull_oci, resolve_remove, resolve_stop,
+    Command, Environ, ImageCommand, RealEnv, RecordCommand, ResolvedBuild, ResolvedDoctor,
+    ResolvedExport, ResolvedExportOci, ResolvedImport, ResolvedImportOci, ResolvedInspect,
+    ResolvedList, ResolvedPrune, ResolvedPs, ResolvedPullOci, ResolvedRemove, ResolvedRun,
+    ResolvedStop, VERSION, help, parse_os, resolve, resolve_build, resolve_build_multi,
+    resolve_doctor, resolve_export, resolve_export_oci, resolve_import, resolve_import_oci,
+    resolve_inspect, resolve_list, resolve_logs, resolve_prune, resolve_ps, resolve_pull_oci,
+    resolve_record_list, resolve_record_remove, resolve_remove, resolve_stop,
 };
 
 /// usage errorのprocess終了code。
@@ -107,6 +108,22 @@ pub fn real_main(
                 let _ = writeln!(stderr, "minictr: {error}");
                 USAGE_EXIT
             }
+        },
+        Command::Record(command) => match command {
+            RecordCommand::List(args) => match resolve_record_list(&args, env) {
+                Ok(resolved) => supervision::record_list(&resolved, stdout, stderr),
+                Err(error) => {
+                    let _ = writeln!(stderr, "minictr: {error}");
+                    USAGE_EXIT
+                }
+            },
+            RecordCommand::Remove(args) => match resolve_record_remove(&args, env) {
+                Ok(resolved) => supervision::record_remove(&resolved, stdout, stderr),
+                Err(error) => {
+                    let _ = writeln!(stderr, "minictr: {error}");
+                    USAGE_EXIT
+                }
+            },
         },
         Command::Doctor(args) => {
             let resolved = match resolve_doctor(&args, env) {
