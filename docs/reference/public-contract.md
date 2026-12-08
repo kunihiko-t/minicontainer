@@ -132,3 +132,10 @@ READMEとguideに記した`minictr` commandは、次の2経路で実行可能性
 ## v1監視起動と保存結果（v1.2.0追加）
 
 `minictr start` はv1だけを受理し、READY後に記録IDを返す。起動0をguest成功とは扱わない。`minictr status [--wait]` はrunning/exited/failed/unknownを区別し、waitは回収後のguest codeを返す。監視役喪失と旧stateはunknown。owner専用logとstateを維持し、PID再利用では停止用リンクを表示しない。詳細と検証根拠は [監視起動の契約](supervised-v1.md)、`registered_state_is_private_and_observable_independent_of_umask` と通常実QEMU E2Eにある。旧run/detach/ps/stop、bundle/wire ABI、kernel固定は維持する。v2監視起動、task別I/O、監視役喪失時の自動回収は保証しない。
+
+## 保存logの表示
+
+`minictr logs` は `start` の記録IDだけを受理し、保存したguestのstdoutとstderrをそれぞれhostのstdoutとstderrへbyteのまま出して0で終わる。
+exitedとfailedの記録は保存長との一致を確かめてから出し、runningとunknownはその時点までの保存分を出す。
+読取失敗は標準出力へ何も出さずに125、`i-<pid>` やIDの構文不正は2で終わる。二つのstreamの前後関係は保証しない。
+検証根拠は unit test（`logs_split_saved_output_back_onto_stdout_and_stderr`、`logs_fail_without_output_when_the_record_cannot_be_read`、`logs_rejects_other_ids_and_options_before_touching_the_store`）と、通常実QEMU E2E（正常終了とecho終了後の出力一致、実行中の記録の0、instance idの拒否）である。詳細は [監視起動の契約](supervised-v1.md) にある。

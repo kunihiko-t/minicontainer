@@ -698,7 +698,9 @@ fn run_revision_e2e(
 
     run_supervised_startup_failures(&minictr)?;
     run_supervised_cli(&minictr, &kernel, workspace)?;
-    log("e2e: 監視CLIの再接続・短命guest・timeout・stop競合・signal・監視役喪失と手動回収成功");
+    log(
+        "e2e: 監視CLIの再接続・保存logの表示・短命guest・timeout・stop競合・signal・監視役喪失と手動回収成功",
+    );
     run_recorded_foundation(&minictr, &kernel)?;
     log("e2e: 監視記録の正常終了・timeout・stop競合、再読取とcleanup成功");
 
@@ -906,6 +908,21 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 if legacy.status.code() != Some(125) || !legacy.stdout.starts_with(b"unknown\t-") {
                     return Err(problem("旧stateを確定結果として扱った".into()));
                 }
+                let running_logs =
+                    run_with_timeout(minictr, &args("logs", &[&id]), None, &[], COMMAND_TIMEOUT)?;
+                if running_logs.status.code() != Some(0) {
+                    return Err(problem(format!("実行中の記録のlogs失敗: {running_logs:?}")));
+                }
+                let instance_logs = run_with_timeout(
+                    minictr,
+                    &args("logs", &[&instance]),
+                    None,
+                    &[],
+                    COMMAND_TIMEOUT,
+                )?;
+                if instance_logs.status.code() != Some(2) || !instance_logs.stdout.is_empty() {
+                    return Err(problem("logsがinstance idを受理した".into()));
+                }
             }
             match case {
                 "stop" => {
@@ -967,6 +984,23 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                         != E2E_STDERR)
             {
                 return Err(problem("保存共有出力が不一致".into()));
+            }
+            if guest_success {
+                let (stdout, stderr) = if case == "normal" {
+                    (E2E_STDOUT, E2E_STDERR)
+                } else {
+                    (b"".as_slice(), b"".as_slice())
+                };
+                let shown =
+                    run_with_timeout(minictr, &args("logs", &[&id]), None, &[], COMMAND_TIMEOUT)?;
+                if shown.status.code() != Some(0)
+                    || shown.stdout != stdout
+                    || shown.stderr != stderr
+                {
+                    return Err(problem(format!(
+                        "{case}: logsの出力が保存logと不一致: {shown:?}"
+                    )));
+                }
             }
             if case == "echo"
                 && (!records

@@ -28,6 +28,8 @@ pub enum Command {
     Start(RunArgs),
     /// 保存された実行結果を読む。
     Status(StatusArgs),
+    /// 監視記録に保存した共有stdout/stderrを表示する。
+    Logs(LogsArgs),
     /// host環境を実行前に診断する。
     Doctor(DoctorArgs),
     /// 記録済みinstanceのlive/stale/corrupt状態を一覧する。
@@ -43,6 +45,15 @@ pub enum Command {
 pub struct StatusArgs {
     pub query: StopArgs,
     pub wait: bool,
+}
+
+/// `logs` commandの型付き引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogsArgs {
+    /// `start`が返した記録ID (`r-<pid>-<token>-<seq>`)。
+    pub id: String,
+    /// `--store`の指定値。`None`なら環境とHOMEから解決する。
+    pub store: Option<PathBuf>,
 }
 
 /// `image` commandの型付きsubcommand。
@@ -295,6 +306,15 @@ pub struct ResolvedStop {
     pub timeout: Duration,
 }
 
+/// `logs`に必要な不変入力を解決した結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLogs {
+    /// 表示する記録ID。
+    pub id: String,
+    /// bundle storeのroot。
+    pub store: PathBuf,
+}
+
 /// `image build`に必要な不変入力を解決した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBuild {
@@ -417,6 +437,10 @@ pub enum CliError {
     MissingStopId,
     /// statusの観測IDがない。
     MissingStatusId,
+    /// `logs`に記録IDが与えられなかった。
+    MissingLogsId,
+    /// `logs`の記録IDが`r-<pid>-<token>-<seq>`のcanonicalな形ではない。
+    InvalidRecordId(String),
     /// `stop`のinstance idが`i-<pid>`の形ではない。
     InvalidInstanceId(String),
     /// `image build`にimageが与えられなかった。
@@ -497,6 +521,8 @@ impl fmt::Display for CliError {
                 formatter.write_str("missing observation id for `minictr status`")
             }
             Self::MissingStopId => formatter.write_str("missing instance id for `minictr stop`"),
+            Self::MissingLogsId => formatter.write_str("missing record id for `minictr logs`"),
+            Self::InvalidRecordId(id) => write!(formatter, "invalid record id: {id}"),
             Self::InvalidInstanceId(id) => {
                 write!(formatter, "invalid instance id: {id}")
             }
@@ -598,7 +624,7 @@ impl std::error::Error for CliError {}
 
 /// 公開command syntax。
 pub fn help() -> &'static str {
-    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
 }
 
 /// OS引数からcommandをparseする。
@@ -611,6 +637,7 @@ pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
         "--version" => return parse_bare_command(arguments, Command::Version),
         "run" | "start" => {}
         "status" => return parse_status(arguments),
+        "logs" => return parse_logs(arguments),
         "doctor" => return parse_doctor(arguments),
         "ps" => return parse_ps(arguments),
         "stop" => return parse_stop(arguments),
@@ -1124,6 +1151,51 @@ fn parse_status(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
         unreachable!()
     };
     Ok(Command::Status(StatusArgs { query, wait }))
+}
+
+/// `logs`の引数をparseする。`--store`は記録IDの前後どこに置いてもよい。
+/// 表示対象は`start`の保存記録だけなので、`i-<pid>`や期限は受け付けず、
+/// 記録IDはstoreを引く前にcanonicalな形だけへ絞る。
+fn parse_logs(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
+    let mut id: Option<String> = None;
+    let mut store: Option<PathBuf> = None;
+
+    let mut rest = arguments.into_iter();
+    while let Some(argument) = rest.next() {
+        if is_option(&argument) {
+            let text = argument.into_string().map_err(CliError::NonUtf8Argument)?;
+            let (name, inline_value) = match text.split_once('=') {
+                Some((name, value)) => (name.to_owned(), Some(OsString::from(value))),
+                None => (text, None),
+            };
+            match name.as_str() {
+                "--store" => {
+                    if store.is_some() {
+                        return Err(CliError::DuplicateOption("--store"));
+                    }
+                    let value = match inline_value {
+                        Some(value) => value,
+                        None => rest.next().ok_or(CliError::MissingValue("--store"))?,
+                    };
+                    store = Some(PathBuf::from(value));
+                }
+                unknown => return Err(CliError::UnknownOption(unknown.to_owned())),
+            }
+            continue;
+        }
+
+        let text = argument.into_string().map_err(CliError::NonUtf8Argument)?;
+        if id.is_some() {
+            return Err(CliError::UnexpectedArgument(text));
+        }
+        id = Some(text);
+    }
+
+    let id = id.ok_or(CliError::MissingLogsId)?;
+    if !is_record_id(&id) {
+        return Err(CliError::InvalidRecordId(id));
+    }
+    Ok(Command::Logs(LogsArgs { id, store }))
 }
 
 /// 停止構文を再利用し、記録IDだけは構造を保ったまま受理する。
@@ -1729,6 +1801,22 @@ pub fn resolve_stop(args: &StopArgs, env: &dyn Environ) -> Result<ResolvedStop, 
         id: args.id.clone(),
         store,
         timeout: args.timeout,
+    })
+}
+
+/// parse済み`logs`引数と環境からstore pathを解決する。
+/// `run`と同じ優先順位で解決し、環境は変更しない。
+pub fn resolve_logs(args: &LogsArgs, env: &dyn Environ) -> Result<ResolvedLogs, CliError> {
+    let store = match &args.store {
+        Some(path) => path.clone(),
+        None => match env.store_override() {
+            Some(path) => PathBuf::from(path),
+            None => default_store_root(env)?,
+        },
+    };
+    Ok(ResolvedLogs {
+        id: args.id.clone(),
+        store,
     })
 }
 
@@ -2757,7 +2845,7 @@ mod tests {
     fn help_names_the_public_run_syntax() {
         assert_eq!(
             help(),
-            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
         );
     }
 
@@ -2805,8 +2893,8 @@ mod tests {
     /// 記述とみなす。`minictr not found`のような診断文はtop verbが一致
     /// しないのでproseとして捨てる。
     fn documented_command_paths(root: &std::path::Path) -> std::collections::BTreeSet<String> {
-        const TOP_VERBS: [&str; 8] = [
-            "run", "start", "status", "doctor", "ps", "stop", "image", "help",
+        const TOP_VERBS: [&str; 9] = [
+            "run", "start", "status", "logs", "doctor", "ps", "stop", "image", "help",
         ];
         let mut paths = std::collections::BTreeSet::new();
         for file in markdown_files(root) {
@@ -4494,5 +4582,93 @@ mod supervision_tests {
         }
         assert!(parse(&["status", "--wait", "--wait", "r-1-2-3"]).is_err());
         assert!(parse(&["stop", "r-1-2-3"]).is_err());
+    }
+
+    #[test]
+    fn logs_takes_one_record_id_and_an_optional_store() {
+        let expected = |store: Option<&str>| {
+            Ok(Command::Logs(LogsArgs {
+                id: "r-12-34-0".into(),
+                store: store.map(PathBuf::from),
+            }))
+        };
+        assert_eq!(parse(&["logs", "r-12-34-0"]), expected(None));
+        assert_eq!(
+            parse(&["logs", "--store", "/data/store", "r-12-34-0"]),
+            expected(Some("/data/store"))
+        );
+        assert_eq!(
+            parse(&["logs", "r-12-34-0", "--store=/data/store"]),
+            expected(Some("/data/store"))
+        );
+    }
+
+    #[test]
+    fn logs_rejects_other_ids_and_options_before_touching_the_store() {
+        assert_eq!(parse(&["logs"]), Err(CliError::MissingLogsId));
+        for id in [
+            "i-12",
+            "r-01-2-3",
+            "r-0-2-3",
+            "r-1-2-03",
+            "../snapshot",
+            "r-4294967296-2-3",
+        ] {
+            assert_eq!(
+                parse(&["logs", id]),
+                Err(CliError::InvalidRecordId(id.into())),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            parse(&["logs", "r-1-2-3", "r-1-2-4"]),
+            Err(CliError::UnexpectedArgument("r-1-2-4".into()))
+        );
+        assert_eq!(
+            parse(&["logs", "--store", "a", "--store", "b", "r-1-2-3"]),
+            Err(CliError::DuplicateOption("--store"))
+        );
+        assert_eq!(
+            parse(&["logs", "r-1-2-3", "--store"]),
+            Err(CliError::MissingValue("--store"))
+        );
+        for option in ["--timeout-ms", "--wait", "--follow"] {
+            assert_eq!(
+                parse(&["logs", option, "r-1-2-3"]),
+                Err(CliError::UnknownOption(option.into())),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn logs_resolves_the_store_like_status() {
+        struct Env;
+        impl Environ for Env {
+            fn store_override(&self) -> Option<OsString> {
+                Some(OsString::from("/env/store"))
+            }
+            fn kernel_override(&self) -> Option<OsString> {
+                None
+            }
+            fn home(&self) -> Option<OsString> {
+                None
+            }
+        }
+        let args = |store: Option<&str>| LogsArgs {
+            id: "r-1-2-3".into(),
+            store: store.map(PathBuf::from),
+        };
+        assert_eq!(
+            resolve_logs(&args(Some("/flag/store")), &Env),
+            Ok(ResolvedLogs {
+                id: "r-1-2-3".into(),
+                store: PathBuf::from("/flag/store"),
+            })
+        );
+        assert_eq!(
+            resolve_logs(&args(None), &Env).map(|resolved| resolved.store),
+            Ok(PathBuf::from("/env/store"))
+        );
     }
 }
