@@ -204,7 +204,7 @@ cargo run -p minictr --locked -- image import --store "$STORE" hello-copy ./hell
 
 ## コマンドと終了コード
 
-`minictr`が実装するコマンドは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
+`minictr`が実装するコマンドは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`record prune`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
 構文と解決の詳細は[第9章](docs/guide/09-minictr-run.md)を参照する。
 
 ```text
@@ -214,6 +214,7 @@ usage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID
 usage: minictr logs [--store PATH] r-<pid>-<token>-<seq>
 usage: minictr record list [--store PATH]
 usage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>
+usage: minictr record prune [--store PATH] [--dry-run] [--force]
 usage: minictr ps [--store PATH]
 usage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>
 usage: minictr doctor [--store PATH] [--kernel PATH]
@@ -325,4 +326,4 @@ MiniContainerはMIT LicenseまたはApache License 2.0の条件で利用でき�
 詳細は[LICENSE-MIT](LICENSE-MIT)と[LICENSE-APACHE](LICENSE-APACHE)を参照する。
 SPDX表記は`MIT OR Apache-2.0`である。
 
-監視起動は `minictr start`、保存結果の再接続は `minictr status [--wait]`、保存した出力の表示は `minictr logs`、保存記録の一覧と削除は `minictr record list` と `minictr record remove` を使う。契約と停止・復旧手順は [v1監視起動](docs/reference/supervised-v1.md) を参照する。
+監視起動は `minictr start`、保存結果の再接続は `minictr status [--wait]`、保存した出力の表示は `minictr logs`、保存記録の一覧と削除は `minictr record list`、`minictr record remove`、`minictr record prune` を使う。契約と停止・復旧手順は [v1監視起動](docs/reference/supervised-v1.md) を参照する。

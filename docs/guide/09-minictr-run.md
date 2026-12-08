@@ -5,7 +5,7 @@ store形式の詳細は第4章、runのlifecycleは第8章を参照する。
 
 ## 構文と解決
 
-`minictr`が実装するcommandは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
+`minictr`が実装するcommandは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`record prune`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
 
 ```text
 usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE
@@ -14,6 +14,7 @@ usage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID
 usage: minictr logs [--store PATH] r-<pid>-<token>-<seq>
 usage: minictr record list [--store PATH]
 usage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>
+usage: minictr record prune [--store PATH] [--dry-run] [--force]
 usage: minictr ps [--store PATH]
 usage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>
 usage: minictr doctor [--store PATH] [--kernel PATH]
@@ -65,6 +66,7 @@ FILEは`--store`と同じくOS pathとして非UTF-8 byteを透過的に扱う�
 `logs`は`start`が返した記録ID（`r-<pid>-<token>-<seq>`）だけを一つ取り、`--store`を一度だけ指定できる。`i-<pid>`の形や`--timeout-ms`、`--wait`は型付きerrorになる。
 `record list`はpositionalを取らず、`--store`だけを一度だけ指定できる。
 `record remove`は`logs`と同じく記録IDだけを一つ取り、`--store`を一度だけ指定できる。
+`record prune`は`image prune`と同じくpositionalを取らず、`--store`と値なしflagの`--dry-run`と`--force`だけを一度ずつ指定できる。`--dry-run`と`--force`の併用と、flagへの`=値`の付与は型付きerrorになる。
 `record`にsubcommandがない場合はcommand不足、未知のsubcommandは未知commandの型付きerrorになる。
 `stop`は`i-<pid>`の形のinstance idを一つ取り、`--store`と`--timeout-ms`を一度ずつ指定できる。
 idの形が合わない引数は型付きerrorであり、state fileを引く前に拒否する。

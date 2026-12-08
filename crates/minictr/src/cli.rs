@@ -65,6 +65,8 @@ pub enum RecordCommand {
     List(RecordListArgs),
     /// 一つの監視記録を削除する。
     Remove(RecordRemoveArgs),
+    /// 消せる監視記録をまとめて一覧し、`--force`の指定時だけ削除する。
+    Prune(RecordPruneArgs),
 }
 
 /// `record list`の型付き引数。
@@ -79,6 +81,17 @@ pub struct RecordListArgs {
 pub struct RecordRemoveArgs {
     /// `start`が返した記録ID (`r-<pid>-<token>-<seq>`)。
     pub id: String,
+    /// `--store`の指定値。`None`なら環境とHOMEから解決する。
+    pub store: Option<PathBuf>,
+}
+
+/// `record prune`の型付き引数。flagは`image prune`と同じである。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordPruneArgs {
+    /// `--dry-run`の指定有無。既定動作と同じく削除しない。
+    pub dry_run: bool,
+    /// `--force`の指定有無。指定時だけ削除する。
+    pub force: bool,
     /// `--store`の指定値。`None`なら環境とHOMEから解決する。
     pub store: Option<PathBuf>,
 }
@@ -355,6 +368,15 @@ pub struct ResolvedRecordRemove {
     /// 削除する記録ID。
     pub id: String,
     /// bundle storeのroot。
+    pub store: PathBuf,
+}
+
+/// `record prune`に必要な不変入力を解決した結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRecordPrune {
+    /// 削除を実行するかどうか。
+    pub force: bool,
+    /// bundle storeのroot。監視記録はその`results/`以下にある。
     pub store: PathBuf,
 }
 
@@ -672,7 +694,7 @@ impl std::error::Error for CliError {}
 
 /// 公開command syntax。
 pub fn help() -> &'static str {
-    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
 }
 
 /// OS引数からcommandをparseする。
@@ -694,6 +716,7 @@ pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
             match subcommand.as_str() {
                 "list" => return parse_record_list(arguments),
                 "remove" => return parse_record_remove(arguments),
+                "prune" => return parse_record_prune(arguments),
                 unknown => return Err(CliError::UnknownCommand(unknown.to_owned())),
             }
         }
@@ -1213,6 +1236,16 @@ fn parse_record_remove(arguments: impl IntoIterator<Item = OsString>) -> Result<
     })))
 }
 
+/// `record prune`の引数をparseする。flagの規則は`image prune`と同じである。
+fn parse_record_prune(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
+    let flags = parse_prune_flags(arguments)?;
+    Ok(Command::Record(RecordCommand::Prune(RecordPruneArgs {
+        dry_run: flags.dry_run,
+        force: flags.force,
+        store: flags.store,
+    })))
+}
+
 /// 記録IDを一つ取るcommandの引数をparseし、`(記録ID, --store)`を返す。
 /// `--store`は記録IDの前後どこに置いてもよい。対象は`start`の保存記録だけ
 /// なので、`i-<pid>`や期限は受け付けず、記録IDはstoreを引く前にcanonicalな
@@ -1507,9 +1540,29 @@ fn parse_image_remove(arguments: impl IntoIterator<Item = OsString>) -> Result<C
     })))
 }
 
-/// `image prune`の引数をparseする。positionalは取らず、`--store`と
-/// 値なしflagの`--dry-run`と`--force`だけを一度ずつ指定できる。
+/// `image prune`の引数をparseする。
 fn parse_image_prune(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
+    let flags = parse_prune_flags(arguments)?;
+    Ok(Command::Image(ImageCommand::Prune(ImagePruneArgs {
+        dry_run: flags.dry_run,
+        force: flags.force,
+        store: flags.store,
+    })))
+}
+
+/// `image prune`と`record prune`が共有するflag。
+struct PruneFlags {
+    dry_run: bool,
+    force: bool,
+    store: Option<PathBuf>,
+}
+
+/// prune系commandの引数をparseする。positionalは取らず、`--store`と
+/// 値なしflagの`--dry-run`と`--force`だけを一度ずつ指定できる。
+/// `--dry-run`と`--force`は同時に指定できない。
+fn parse_prune_flags(
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<PruneFlags, CliError> {
     let mut dry_run = false;
     let mut force = false;
     let mut store: Option<PathBuf> = None;
@@ -1564,11 +1617,11 @@ fn parse_image_prune(arguments: impl IntoIterator<Item = OsString>) -> Result<Co
     if dry_run && force {
         return Err(CliError::ConflictingOptions("--dry-run", "--force"));
     }
-    Ok(Command::Image(ImageCommand::Prune(ImagePruneArgs {
+    Ok(PruneFlags {
         dry_run,
         force,
         store,
-    })))
+    })
 }
 
 /// `image export-oci`の引数をparseする。IMAGEを一つ取り、`--output`は必須で
@@ -1915,6 +1968,25 @@ pub fn resolve_record_remove(
     };
     Ok(ResolvedRecordRemove {
         id: args.id.clone(),
+        store,
+    })
+}
+
+/// parse済み`record prune`引数と環境からstore pathを解決する。
+/// `run`と同じ優先順位で解決し、環境は変更しない。
+pub fn resolve_record_prune(
+    args: &RecordPruneArgs,
+    env: &dyn Environ,
+) -> Result<ResolvedRecordPrune, CliError> {
+    let store = match &args.store {
+        Some(path) => path.clone(),
+        None => match env.store_override() {
+            Some(path) => PathBuf::from(path),
+            None => default_store_root(env)?,
+        },
+    };
+    Ok(ResolvedRecordPrune {
+        force: args.force,
         store,
     })
 }
@@ -2944,7 +3016,7 @@ mod tests {
     fn help_names_the_public_run_syntax() {
         assert_eq!(
             help(),
-            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
         );
     }
 
@@ -4791,9 +4863,57 @@ mod supervision_tests {
         );
         assert_eq!(parse(&["record"]), Err(CliError::MissingCommand));
         assert_eq!(
-            parse(&["record", "prune"]),
-            Err(CliError::UnknownCommand("prune".into()))
+            parse(&["record", "clean"]),
+            Err(CliError::UnknownCommand("clean".into()))
         );
+    }
+
+    // Catches the record prune syntax drifting from image prune: the same
+    // flags, the same dry-run default, and the same rejections.
+    #[test]
+    fn record_prune_takes_the_image_prune_flags() {
+        assert_eq!(
+            parse(&["record", "prune"]),
+            Ok(Command::Record(RecordCommand::Prune(RecordPruneArgs {
+                dry_run: false,
+                force: false,
+                store: None,
+            })))
+        );
+        assert_eq!(
+            parse(&["record", "prune", "--dry-run", "--store=/data/store"]),
+            Ok(Command::Record(RecordCommand::Prune(RecordPruneArgs {
+                dry_run: true,
+                force: false,
+                store: Some(PathBuf::from("/data/store")),
+            })))
+        );
+        assert_eq!(
+            parse(&["record", "prune", "--force"]),
+            Ok(Command::Record(RecordCommand::Prune(RecordPruneArgs {
+                dry_run: false,
+                force: true,
+                store: None,
+            })))
+        );
+        for (arguments, expected) in [
+            (
+                &["--dry-run", "--force"][..],
+                CliError::ConflictingOptions("--dry-run", "--force"),
+            ),
+            (&["--force=yes"], CliError::UnexpectedValue("--force")),
+            (
+                &["--force", "--force"],
+                CliError::DuplicateOption("--force"),
+            ),
+            (&["--store"], CliError::MissingValue("--store")),
+            (&["--all"], CliError::UnknownOption("--all".into())),
+            (&["r-1-2-3"], CliError::UnexpectedArgument("r-1-2-3".into())),
+        ] {
+            let mut full = vec!["record", "prune"];
+            full.extend_from_slice(arguments);
+            assert_eq!(parse(&full), Err(expected), "{arguments:?}");
+        }
     }
 
     #[test]
@@ -4854,6 +4974,20 @@ mod supervision_tests {
             Ok(ResolvedRecordRemove {
                 id: "r-1-2-3".into(),
                 store: PathBuf::from("/flag/store"),
+            })
+        );
+        assert_eq!(
+            resolve_record_prune(
+                &RecordPruneArgs {
+                    dry_run: false,
+                    force: true,
+                    store: None,
+                },
+                &Env
+            ),
+            Ok(ResolvedRecordPrune {
+                force: true,
+                store: PathBuf::from("/env/store"),
             })
         );
     }

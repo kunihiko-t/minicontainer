@@ -497,6 +497,65 @@ pub fn record_remove(
     }
 }
 
+/// `record remove`が今消す監視記録をまとめて扱う。既定と`--dry-run`は候補の
+/// 記録IDを一行ずつ出すだけで何も変えず、`--force`は候補を消して
+/// `<記録ID> removed`を一行ずつ出す。
+///
+/// 候補は確定済みの記録、監視役を失った記録、削除が途中で止まった記録である。
+/// 実行中の記録とQEMUへの停止用リンクが有効な記録は候補にせず、何も出さない。
+/// 各記録は`record remove`と同じ検査で一度だけ判定する。`--force`は候補表示を
+/// 使い回さず、各記録を`remove`でその時点の状態から判定してそのまま消す。
+/// 一覧の後に別の削除で消えた記録は飛ばす。壊れた記録と削除に失敗した記録は
+/// 標準エラー出力へ理由を出して残りを続け、最後に125で終わる。
+pub fn record_prune(
+    args: &cli::ResolvedRecordPrune,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let listed = RunRecords::open(&args.store).and_then(|records| {
+        let entries = records.list()?;
+        Ok((records, entries))
+    });
+    let (records, entries) = match listed {
+        Ok(listed) => listed,
+        Err(e) => {
+            let _ = writeln!(stderr, "minictr: {e}");
+            return RUNTIME_EXIT;
+        }
+    };
+    // 同じIDの記録と削除途中のdirectoryが並んでも、判定は一度にする。
+    let mut ids: Vec<&str> = entries.iter().map(RecordEntry::id).collect();
+    ids.dedup();
+    let mut failed = false;
+    for id in ids {
+        let verdict = if args.force {
+            records.remove(id)
+        } else {
+            records.check_remove(id)
+        };
+        let line = match verdict {
+            Ok(Removal::Removed) if args.force => format!("{id} removed"),
+            Ok(Removal::Removed) => id.to_owned(),
+            Ok(Removal::Running | Removal::LiveInstance(_)) => continue,
+            Err(_) if !records.remains(id) => continue,
+            Err(e) => {
+                let _ = writeln!(stderr, "minictr: 記録{id}を削除できない: {e}");
+                failed = true;
+                continue;
+            }
+        };
+        if let Err(e) = writeln!(stdout, "{line}") {
+            let _ = writeln!(stderr, "minictr: {e}");
+            return RUNTIME_EXIT;
+        }
+    }
+    if let Err(e) = stdout.flush() {
+        let _ = writeln!(stderr, "minictr: {e}");
+        return RUNTIME_EXIT;
+    }
+    if failed { RUNTIME_EXIT } else { 0 }
+}
+
 /// 監視記録の共有stdout/stderr logを、hostのstdoutとstderrへそれぞれ出す。
 ///
 /// 記録の検証は`status`と同じ`observe`が行い、確定済みの記録では保存長と
@@ -570,6 +629,23 @@ mod tests {
                 &mut err,
             );
             (code, out, err)
+        }
+        /// `record prune`を実行し、終了code、標準出力、標準エラー出力を返す。
+        fn prune(&self, force: bool) -> (i32, String, String) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = record_prune(
+                &cli::ResolvedRecordPrune {
+                    force,
+                    store: self.0.clone(),
+                },
+                &mut out,
+                &mut err,
+            );
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
         }
     }
     impl Drop for LogStore {
@@ -660,6 +736,66 @@ mod tests {
         let (code, out, _) = store.remove(&id);
         assert_eq!(code, RUNTIME_EXIT);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn record_prune_lists_then_removes_what_record_remove_would() {
+        let store = LogStore::new("prune");
+        let records = RunRecords::open(&store.0).unwrap();
+        assert_eq!(store.prune(false), (0, String::new(), String::new()));
+        assert_eq!(store.prune(true), (0, String::new(), String::new()));
+
+        let running = records.begin().unwrap();
+        // handleを放棄した記録と、削除が途中で止まった記録は候補になる。
+        let abandoned = records.begin().unwrap().id().to_owned();
+        let interrupted = records.begin().unwrap().id().to_owned();
+        let results = store.0.join("results");
+        std::fs::rename(
+            results.join(&interrupted),
+            results.join(format!(".removing-{interrupted}")),
+        )
+        .unwrap();
+        let broken = records.begin().unwrap().id().to_owned();
+        std::fs::write(results.join(&broken).join("snapshot"), b"broken").unwrap();
+        let mut candidates = [abandoned, interrupted];
+        candidates.sort();
+
+        // 既定は候補を出すだけで消さない。壊れた記録は理由を出して125にする。
+        let (code, out, err) = store.prune(false);
+        assert_eq!(code, RUNTIME_EXIT);
+        assert_eq!(out, format!("{}\n", candidates.join("\n")));
+        assert!(
+            err.starts_with(&format!("minictr: 記録{broken}を削除できない: ")),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&results).unwrap().count(), 4);
+
+        // `--force`は同じ候補を消し、実行中の記録と壊れた記録は残す。
+        let (code, out, err) = store.prune(true);
+        assert_eq!(code, RUNTIME_EXIT);
+        assert_eq!(
+            out,
+            candidates
+                .iter()
+                .map(|id| format!("{id} removed\n"))
+                .collect::<String>()
+        );
+        assert!(err.contains(&broken), "{err}");
+        assert!(results.join(running.id()).is_dir());
+        assert!(results.join(&broken).is_dir());
+        assert_eq!(std::fs::read_dir(&results).unwrap().count(), 2);
+
+        // 壊れた記録を片付けると、実行中の記録だけが残り候補はない。
+        std::fs::remove_dir_all(results.join(&broken)).unwrap();
+        assert_eq!(store.prune(true), (0, String::new(), String::new()));
+        let id = running.id().to_owned();
+        drop(running);
+        assert_eq!(store.prune(false), (0, format!("{id}\n"), String::new()));
+        assert_eq!(
+            store.prune(true),
+            (0, format!("{id} removed\n"), String::new())
+        );
+        assert_eq!(store.list(), (0, "RECORD\tSTATE\tCODE\tINSTANCE\n".into()));
     }
 
     #[test]
