@@ -906,7 +906,37 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
             }
             Ok(())
         };
+        // `logs --follow`は監視役が書き込み得る間は追従し、記録が確定してから
+        // 終わる。終了直後の`status`は待たずに確定結果を返せなければならない。
+        let follow = |stdout: &[u8], stderr: &[u8], settled: &[u8]| -> Result<(), E2EError> {
+            let followed = run_with_timeout(
+                minictr,
+                &args("logs", &["--follow", &id]),
+                None,
+                &[],
+                COMMAND_TIMEOUT,
+            )?;
+            if followed.status.code() != Some(0)
+                || followed.stdout != stdout
+                || followed.stderr != stderr
+            {
+                return Err(problem(format!(
+                    "{case}: logs --followの出力が不正: {followed:?}"
+                )));
+            }
+            let after = inspect(false, "1000")?;
+            if !after.stdout.starts_with(settled) {
+                return Err(problem(format!(
+                    "{case}: logs --followが記録の確定前に終わった: {after:?}"
+                )));
+            }
+            Ok(())
+        };
         let verification = (|| -> Result<(), E2EError> {
+            if case == "normal" {
+                // 起動直後から追従し、実行の終わりまでの出力を過不足なく出す。
+                follow(E2E_STDOUT, E2E_STDERR, b"exited\t42\t")?;
+            }
             if !guest_success {
                 let running = inspect(false, "1000")?;
                 if !running.status.success() || !running.stdout.starts_with(b"running\t-\ti-") {
@@ -979,6 +1009,8 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 "interrupt" => {
                     signal_process(monitor, libc::SIGTERM).map_err(|e| problem(e.to_string()))?
                 }
+                // 出力しないguestを実行中から追従し、期限で実行が終わるまで待つ。
+                "timeout" => follow(b"", b"", b"failed\t125\t")?,
                 "lost" => {
                     signal_process(monitor, libc::SIGKILL).map_err(|e| problem(e.to_string()))?;
                     let deadline = Instant::now() + Duration::from_secs(3);
