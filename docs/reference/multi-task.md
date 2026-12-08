@@ -37,5 +37,8 @@ SHAは小文字40桁で明示する。`--multi`はtask-local fault処理を含�
 通常のv1 E2E（READY、stdin/EOF、stdout/stderr、exit 42、timeout、cleanup）を先に実行し、
 公開build-multi/exportのbytes一致と正常2 taskのPID別code 7を確認し、
 その後illegal instructionとstore faultのcode 70、survivorの出力とcode 7、最終code 70、cleanupを確認する。
+正常2 taskと二つのfault分離は、既定の1 vCPUと`--cpus 2`の両方で実行し、
+どのhartがどのtaskを実行しても同じPID別結果とtaskごとの出力順を要求する。
+上記の検証SHAのkernelはboot hartだけでprocessを実行するため、`--cpus 2`の回でも追加のhartはOpenSBIに留まる。
 Ubuntu CIは上記の検証SHAを明示して継続検査する。候補の更新はリリースkernel更新とは独立である。
 物理FPGA、macOS実機でのQEMU動作、task別I/Oはこの検査の対象外である。

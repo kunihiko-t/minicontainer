@@ -311,21 +311,34 @@ pub(crate) fn run_compat_multi(workspace: &Path, revision: &str) -> Result<Strin
     let fault = guest_root.join("minios-guest-proc-fault");
     let survivor = guest_root.join("minios-guest-sched-b");
     let minictr = workspace.join("target/debug/minictr");
-    let normal = run_multi_build_path(
-        &minictr,
-        &kernel,
-        &[
-            ("first", survivor.as_path(), vec![]),
-            ("second", survivor.as_path(), vec![]),
-        ],
-    )?;
-    check_multi_normal_result(normal.status, &normal.stdout, &normal.stderr)?;
-    transcript.push_str(&format!("e2e: multi-task normal成功 (pid0=7, pid1=7, b1/b2/b3各2回, minictr pid={}, qemu before={:?} after={:?}, elapsed={:.1}s)\n", normal.minictr_pid, normal.qemu_before, normal.qemu_after, normal.elapsed.as_secs_f64()));
-    for mode in ["illegal", "store"] {
-        let report = run_multi_fault_path(&minictr, &kernel, &fault, &survivor, mode)?;
-        transcript.push_str(&format!("e2e: multi-task {mode}分離成功 (pid0=70, pid1=7, b3到達, minictr pid={}, qemu before={:?} after={:?}, elapsed={:.1}s)\n", report.minictr_pid, report.qemu_before, report.qemu_after, report.elapsed.as_secs_f64()));
+    for (cpus, extra) in multi_cpu_variants() {
+        let normal = run_multi_build_path(
+            &minictr,
+            &kernel,
+            &[
+                ("first", survivor.as_path(), vec![]),
+                ("second", survivor.as_path(), vec![]),
+            ],
+            &extra,
+        )?;
+        check_multi_normal_result(normal.status, &normal.stdout, &normal.stderr)?;
+        transcript.push_str(&format!("e2e: multi-task normal成功 (cpus={cpus}, pid0=7, pid1=7, b1/b2/b3各2回, minictr pid={}, qemu before={:?} after={:?}, elapsed={:.1}s)\n", normal.minictr_pid, normal.qemu_before, normal.qemu_after, normal.elapsed.as_secs_f64()));
+        for mode in ["illegal", "store"] {
+            let report = run_multi_fault_path(&minictr, &kernel, &fault, &survivor, mode, &extra)?;
+            transcript.push_str(&format!("e2e: multi-task {mode}分離成功 (cpus={cpus}, pid0=70, pid1=7, b3到達, minictr pid={}, qemu before={:?} after={:?}, elapsed={:.1}s)\n", report.minictr_pid, report.qemu_before, report.qemu_after, report.elapsed.as_secs_f64()));
+        }
     }
     Ok(transcript)
+}
+
+/// multi-taskの各caseを走らせるvCPU数と、`minictr run`へ足すoption。
+/// 既定の1 vCPUに加えて`--cpus 2`でも走らせる。MiniOSが二つ目のhartでも
+/// processを実行する版では、どちらのhartもtaskを実行しうる。
+fn multi_cpu_variants() -> [(u32, Vec<OsString>); 2] {
+    [
+        (1, Vec::new()),
+        (2, vec![OsString::from("--cpus"), OsString::from("2")]),
+    ]
 }
 
 fn verify_multi_ancestor(checkout: &Path, revision: &str, required: &str) -> Result<(), E2EError> {
@@ -377,10 +390,12 @@ fn read_guest_fixture(path: &Path) -> Result<Vec<u8>, E2EError> {
 }
 
 /// 公開build-multi/exportで登録と決定的なbundle bytesを確認して起動する。
+/// `extra`は`minictr run`へ渡すrun optionで、空なら既定の資源で起動する。
 fn run_multi_build_path(
     minictr: &Path,
     kernel: &Path,
     images: &[(&str, &Path, Vec<&str>)],
+    extra: &[OsString],
 ) -> Result<CaseReport, E2EError> {
     let elfs = images
         .iter()
@@ -427,7 +442,7 @@ fn run_multi_build_path(
             actual: format!("exportの{} bytesが不一致", actual.len()),
         });
     }
-    let report = run_case_in_store(minictr, store, kernel, HAPPY_PATH_TIMEOUT_MS)?;
+    let report = run_case_in_store(minictr, store, kernel, HAPPY_PATH_TIMEOUT_MS, extra)?;
     let scratch_path = scratch.path().to_owned();
     drop(scratch);
     if scratch_path.exists() {
@@ -460,11 +475,13 @@ fn run_multi_fault_path(
     fault: &Path,
     survivor: &Path,
     mode: &str,
+    extra: &[OsString],
 ) -> Result<CaseReport, E2EError> {
     let report = run_multi_build_path(
         minictr,
         kernel,
         &[("fault", fault, vec![mode]), ("survivor", survivor, vec![])],
+        extra,
     )?;
     check_multi_fault_result(report.status, &report.stdout, &report.stderr)?;
     Ok(report)
@@ -1604,21 +1621,24 @@ fn run_case(
     kernel: &Path,
     timeout_ms: &str,
 ) -> Result<CaseReport, E2EError> {
-    run_case_in_store(minictr, prepare_store(elf)?, kernel, timeout_ms)
+    run_case_in_store(minictr, prepare_store(elf)?, kernel, timeout_ms, &[])
 }
 
 /// 用意済みの一時storeで`minictr run`を一回実行し、cleanupまで検証する。
+/// `extra`は`--cpus 2`のようなrun optionで、image名の直前に入る。
 fn run_case_in_store(
     minictr: &Path,
     store: TempStore,
     kernel: &Path,
     timeout_ms: &str,
+    extra: &[OsString],
 ) -> Result<CaseReport, E2EError> {
     let store_path = store.path.clone();
     let qemu_before = qemu_pids()?;
     let payload_before = payload_temp_leftovers();
     let started = Instant::now();
-    let outcome = run_minictr(minictr, &store.path, kernel, timeout_ms, E2E_IMAGE);
+    let outcome =
+        run_minictr_with_extra_args(minictr, &store.path, kernel, timeout_ms, E2E_IMAGE, extra);
     let elapsed = started.elapsed();
     let qemu_after = check_case_leftovers(&qemu_before, &payload_before, store, &store_path)?;
     let completed = outcome?;
@@ -1680,7 +1700,7 @@ fn run_happy_path(minictr: &Path, kernel: &Path, workspace: &Path) -> Result<Cas
     let store = TempStore::empty();
     let digest = run_image_build(minictr, &store.path, &elf)?;
     run_image_inspect(minictr, &store.path, &digest, elf_len)?;
-    let report = run_case_in_store(minictr, store, kernel, HAPPY_PATH_TIMEOUT_MS)?;
+    let report = run_case_in_store(minictr, store, kernel, HAPPY_PATH_TIMEOUT_MS, &[])?;
 
     if report.status != Some(E2E_EXIT_CODE) {
         return Err(E2EError::UnexpectedRun {
@@ -2057,31 +2077,13 @@ fn run_resources_path(minictr: &Path, kernel: &Path) -> Result<CaseReport, E2EEr
         OsString::from("--cpus"),
         OsString::from("2"),
     ];
-    let store = prepare_store(&hello_elf_bytes())?;
-    let store_path = store.path.clone();
-    let qemu_before = qemu_pids()?;
-    let payload_before = payload_temp_leftovers();
-    let started = Instant::now();
-    let outcome = run_minictr_with_extra_args(
+    let report = run_case_in_store(
         minictr,
-        &store.path,
+        prepare_store(&hello_elf_bytes())?,
         kernel,
         HAPPY_PATH_TIMEOUT_MS,
-        E2E_IMAGE,
         &extra,
-    );
-    let elapsed = started.elapsed();
-    let qemu_after = check_case_leftovers(&qemu_before, &payload_before, store, &store_path)?;
-    let completed = outcome?;
-    let report = CaseReport {
-        minictr_pid: completed.pid,
-        qemu_before,
-        qemu_after,
-        elapsed,
-        status: completed.status.code(),
-        stdout: completed.stdout,
-        stderr: completed.stderr,
-    };
+    )?;
 
     if report.status != Some(E2E_EXIT_CODE) {
         return Err(E2EError::UnexpectedRun {
