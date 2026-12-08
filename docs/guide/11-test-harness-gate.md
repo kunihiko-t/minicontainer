@@ -12,25 +12,25 @@ Rustは1.98.0 stableの完全一致を要求し、`riscv64gc-unknown-none-elf` t
 QEMUは8.2.0以上を要求し、Gitはversionの読み取りを確認する。
 不足があれば、導入手順つきの診断を出して失敗する。
 
-## checkは18段階を順に実行する
+## checkは20段階を順に実行する
 
-`cargo xtask check`は18段階の検査を番号順に実行し、最初の失敗で停止する。
-`cargo xtask check-host`は実QEMUの最終段階を除く17段階を同じ順序で実行する。
+`cargo xtask check`は20段階の検査を番号順に実行し、最初の失敗で停止する。
+`cargo xtask check-host`は実QEMUの最終段階を除く19段階を同じ順序で実行する。
 依存関係を解決するすべてのCargo phaseは`--locked`で実行する。
-各段階は`[n/18]`または`[n/17]`の開始行と経過秒つきの成否行を出し、最後に全体の要約を出す。
+各段階は`[n/20]`または`[n/19]`の開始行と経過秒つきの成否行を出し、最後に全体の要約を出す。
 
 | 段階 | 検査 |
 | --- | --- |
 | 1 | `cargo fmt --all -- --check`による書式検査 |
 | 2 | Markdown内のローカルリンクの検査 |
 | 3 | 必須文書、禁止内容、ワークフロー、コミットのメールアドレスの検査 |
-| 4〜8 | bundle、protocol、runtime、minictr、xtaskの順にClippyを実行 |
-| 9〜13 | 同じcrate順に単体テストを実行 |
-| 14 | 固定seedによるbounded fuzz smoke (bundle 500、uart 2000入力) |
-| 15 | 同梱ゲスト例 (guest-hello) のrelease build |
-| 16 | stdin echoのゲスト例 (guest-echo) のrelease build |
-| 17 | `cargo build --workspace --locked`によるビルド |
-| 18 | 実QEMUによるエンドツーエンド検証 |
+| 4〜9 | bundle、protocol、runtime、oci、minictr、xtaskの順にClippyを実行 |
+| 10〜15 | 同じcrate順に単体テストを実行 |
+| 16 | 固定seedによるbounded fuzz smoke (bundle 500、uart 2000入力) |
+| 17 | 同梱ゲスト例 (guest-hello) のrelease build |
+| 18 | stdin echoのゲスト例 (guest-echo) のrelease build |
+| 19 | `cargo build --workspace --locked`によるビルド |
+| 20 | 実QEMUによるエンドツーエンド検証 |
 
 Clippyには`--all-targets --locked -- -D warnings`、単体テストには`--locked`を指定する。
 
@@ -85,7 +85,7 @@ Pull Requestの統合条件は[コントリビュート](../../CONTRIBUTING.md)�
 
 ## E2Eは最終段階である
 
-第18段階は、pin留めしたminiOS revisionからguest kernelをbuildし、同梱ゲストを公開CLIの`image build`、`image inspect`、`run`へ一続きで通して、標準出力、標準エラー出力、終了code 42を確認する。
+第20段階は、pin留めしたminiOS revisionからguest kernelをbuildし、同梱ゲストを公開CLIの`image build`、`image inspect`、`run`へ一続きで通して、標準出力、標準エラー出力、終了code 42を確認する。
 resources経路では`--memory 256 --cpus 2`の非既定値でも同じ出力と終了codeになり、QEMUと一時領域の残留がないことを確認する。
 timeout経路、malformed-frame経路、出力上限経路では、非0終了に加えてQEMUと一時領域の残留がないことを確認する。
 timeout経路とmalformed-frame経路では失敗時にguest出力を転送しない。
@@ -112,7 +112,7 @@ cargo xtask compat --minios-rev "$revision"
 ```
 
 `--minios-rev`は小文字の16進数40桁の完全なcommit SHAを必須とし、branch名や短縮SHAは受け付けない。
-まず`check-host`の17段階を実行し、成功後に選択したrevisionのkernelをbuildする。
+まず`check-host`の19段階を実行し、成功後に選択したrevisionのkernelをbuildする。
 ソースcacheは`target/compat/<revision>/minios`で、通常の`target/e2e/minios`と共有しない。
 transcriptには対象revision、期待するABI tag、QEMU versionと各経路の結果が残る。
 helloとechoのバンドル登録、READYを経由する起動、stdinとEOF、stdoutとstderr、exit 42、timeout、processと一時領域の回収を含め、通常のE2E全体を再利用する。

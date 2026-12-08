@@ -293,8 +293,8 @@ cargo xtask check-host
 cargo xtask check
 ```
 
-`check`はrustfmt、Markdownリンク、公開対象ファイル、crateごとのClippyと単体テスト、固定seedのbounded fuzz smoke、同梱ゲストのビルド、lockfileを使ったworkspaceのビルド、実QEMU end-to-end検証を18段階で実行する。
-`check-host`は実QEMU検証を除く17段階を実行する。
+`check`はrustfmt、Markdownリンク、公開対象ファイル、crateごとのClippyと単体テスト、固定seedのbounded fuzz smoke、同梱ゲストのビルド、lockfileを使ったworkspaceのビルド、実QEMU end-to-end検証を20段階で実行する。
+`check-host`は実QEMU検証を除く19段階を実行する。
 CIはUbuntu 24.04で`setup`と`check`に加えて配布archiveのsmoke、OCI interop、互換性fixtureを検証し、Apple SiliconのmacOSで`check-host`を実行する。
 
 E2Eは固定リビジョンのminiOSカーネルをビルドし、同梱ゲストを公開CLIへ一続きで通して、標準出力、標準エラー出力、終了コード、QEMUの回収、一時ディレクトリーの後始末を確認する。
