@@ -892,6 +892,20 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
             query.push(OsString::from(&id));
             run_with_timeout(minictr, &query, None, &[], COMMAND_TIMEOUT)
         };
+        // まだ消せない記録は、既定のpruneにも`--force`にも候補として出ない。
+        let prune_keeps = |reason: &str| -> Result<(), E2EError> {
+            for flags in [&[][..], &["--force"][..]] {
+                let pruned =
+                    run_with_timeout(minictr, &record("prune", flags), None, &[], COMMAND_TIMEOUT)?;
+                if pruned.status.code() != Some(0)
+                    || !pruned.stdout.is_empty()
+                    || !root.join("results").join(&id).is_dir()
+                {
+                    return Err(problem(format!("{reason}をpruneの候補にした: {pruned:?}")));
+                }
+            }
+            Ok(())
+        };
         let verification = (|| -> Result<(), E2EError> {
             if !guest_success {
                 let running = inspect(false, "1000")?;
@@ -950,6 +964,7 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 {
                     return Err(problem(format!("実行中の記録を削除した: {kept:?}")));
                 }
+                prune_keeps("実行中の記録")?;
             }
             match case {
                 "stop" => {
@@ -992,6 +1007,7 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                             "停止用リンクのある記録を削除した: {kept:?}"
                         )));
                     }
+                    prune_keeps("停止用リンクのある記録")?;
                     run_checked(
                         minictr,
                         &args("stop", &["--timeout-ms", "100", &instance]),
@@ -1075,13 +1091,23 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
             if listed.status.code() != Some(0) || listed.stdout != table {
                 return Err(problem(format!("{case}: 記録の一覧が不正: {listed:?}")));
             }
-            let removed = run_with_timeout(
-                minictr,
-                &record("remove", &[&id]),
-                None,
-                &[],
-                COMMAND_TIMEOUT,
-            )?;
+            let candidates =
+                run_with_timeout(minictr, &record("prune", &[]), None, &[], COMMAND_TIMEOUT)?;
+            if candidates.status.code() != Some(0)
+                || candidates.stdout != format!("{id}\n").into_bytes()
+                || !root.join("results").join(&id).is_dir()
+            {
+                return Err(problem(format!(
+                    "{case}: pruneの候補が不正: {candidates:?}"
+                )));
+            }
+            // 削除は`record remove`と`record prune --force`の両方で確かめる。
+            let removal = if case == "normal" || case == "lost" {
+                record("prune", &["--force"])
+            } else {
+                record("remove", &[&id])
+            };
+            let removed = run_with_timeout(minictr, &removal, None, &[], COMMAND_TIMEOUT)?;
             if removed.status.code() != Some(0)
                 || removed.stdout != format!("{id} removed\n").into_bytes()
             {

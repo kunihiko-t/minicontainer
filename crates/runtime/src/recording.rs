@@ -251,6 +251,14 @@ impl RunRecords {
         canonical_record(id) && fs::symlink_metadata(self.root.join(id)).is_ok()
     }
 
+    /// 記録IDの記録か、その削除途中のdirectoryが`results/`に今も残っているか。
+    /// 判定の後に別の削除で消えた記録を、消せなかった記録と見分けるために使う。
+    /// 中身は検査しない。
+    pub fn remains(&self, id: &str) -> bool {
+        self.contains(id)
+            || (canonical_record(id) && fs::symlink_metadata(self.removing(id)).is_ok())
+    }
+
     /// 確定済みの記録と、監視役を失った未確定の記録を削除する。
     ///
     /// 監視役が生きている記録、生死を確かめられない記録、QEMUへの停止用リンクが
@@ -259,24 +267,43 @@ impl RunRecords {
     /// その後で中身を消す。中身の削除が途中で止まっても、同じIDの`remove`が
     /// 残りを消して削除を終える。
     pub fn remove(&self, id: &str) -> io::Result<Removal> {
-        if !canonical_record(id) {
-            return Err(invalid());
+        let verdict = self.check_remove(id)?;
+        if verdict != Removal::Removed {
+            return Ok(verdict);
         }
-        let removing = self.root.join(format!("{REMOVING_PREFIX}{id}"));
-        match self.directory(id) {
-            Ok(root) => {
-                if let Some(refusal) = self.refusal(id)? {
-                    return Ok(refusal);
-                }
-                fs::rename(root, &removing)?;
-                File::open(&self.root)?.sync_all()?;
-            }
+        let removing = self.removing(id);
+        match fs::rename(self.root.join(id), &removing) {
+            Ok(()) => File::open(&self.root)?.sync_all()?,
+            // 削除途中の記録は、既に削除中の名前へ移っている。
             Err(e) if e.kind() == io::ErrorKind::NotFound => checked_directory(&removing)?,
             Err(e) => return Err(e),
         }
         fs::remove_dir_all(&removing)?;
         File::open(&self.root)?.sync_all()?;
         Ok(Removal::Removed)
+    }
+
+    /// `remove`が今その記録を消すかを、何も変えずに答える。`Removal::Removed`は
+    /// 消せることを表し、削除途中の記録もここに入る。判定は`remove`と同じだが、
+    /// 答えた後に監視役やinstanceの状態が変わり得るため、消すときは改めて
+    /// `remove`を呼ぶ。壊れた記録と不正なIDはerrorになる。
+    pub fn check_remove(&self, id: &str) -> io::Result<Removal> {
+        if !canonical_record(id) {
+            return Err(invalid());
+        }
+        match self.directory(id) {
+            Ok(_) => Ok(self.refusal(id)?.unwrap_or(Removal::Removed)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                checked_directory(&self.removing(id))?;
+                Ok(Removal::Removed)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 削除途中の記録directoryの名前。
+    fn removing(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{REMOVING_PREFIX}{id}"))
     }
 
     /// 記録を消してはいけない理由。`observe`は読めない生死をUnknownへ倒すが、
@@ -1119,8 +1146,12 @@ mod tests {
         let temp = Temp::new();
         let records = RunRecords::open(&temp.0).unwrap();
         let id = finished(&records);
+        // 事前検査は消せると答えるだけで、記録には触れない。
+        assert_eq!(records.check_remove(&id).unwrap(), Removal::Removed);
+        assert!(records.contains(&id) && records.remains(&id));
         assert_eq!(records.remove(&id).unwrap(), Removal::Removed);
         assert_eq!(fs::read_dir(&records.root).unwrap().count(), 0);
+        assert!(!records.remains(&id));
         assert_eq!(
             records.observe(&id).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -1139,9 +1170,14 @@ mod tests {
             records.list().unwrap(),
             vec![RecordEntry::Removing(id.clone())]
         );
+        assert_eq!(records.check_remove(&id).unwrap(), Removal::Removed);
+        assert!(removing.is_dir());
+        // 削除途中の記録はIDの名前には無いが、まだ残っている。
+        assert!(!records.contains(&id) && records.remains(&id));
         assert_eq!(records.remove(&id).unwrap(), Removal::Removed);
         assert!(records.list().unwrap().is_empty());
         assert!(!removing.exists());
+        assert!(!records.remains(&id));
     }
 
     #[test]
@@ -1161,6 +1197,7 @@ mod tests {
         atomic_snapshot(&previous_boot.root, &previous_boot.snapshot).unwrap();
         for id in [lost, abandoned, previous_boot.id().to_owned()] {
             assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Unknown);
+            assert_eq!(records.check_remove(&id).unwrap(), Removal::Removed);
             assert_eq!(records.remove(&id).unwrap(), Removal::Removed);
             assert!(records.observe(&id).is_err());
         }
@@ -1172,6 +1209,7 @@ mod tests {
         let temp = Temp::new();
         let records = RunRecords::open(&temp.0).unwrap();
         let run = records.begin().unwrap();
+        assert_eq!(records.check_remove(run.id()).unwrap(), Removal::Running);
         assert_eq!(records.remove(run.id()).unwrap(), Removal::Running);
         assert_eq!(
             records.observe(run.id()).unwrap(),
@@ -1202,6 +1240,10 @@ mod tests {
         drop(linked);
         assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Unknown);
         assert_eq!(
+            records.check_remove(&id).unwrap(),
+            Removal::LiveInstance(instance.clone())
+        );
+        assert_eq!(
             records.remove(&id).unwrap(),
             Removal::LiveInstance(instance)
         );
@@ -1218,7 +1260,9 @@ mod tests {
         let temp = Temp::new();
         let records = RunRecords::open(&temp.0).unwrap();
         for id in ["../../outside", "r-01-2-3", "i-12", ""] {
+            assert!(records.check_remove(id).is_err(), "{id}");
             assert!(records.remove(id).is_err(), "{id}");
+            assert!(!records.remains(id), "{id}");
         }
         let id = records.begin().unwrap().id().to_owned();
         fs::write(
@@ -1226,6 +1270,7 @@ mod tests {
             b"minicontainer-result-v99\n",
         )
         .unwrap();
+        assert!(records.check_remove(&id).is_err());
         assert!(records.remove(&id).is_err());
         assert!(records.root.join(&id).is_dir());
 
@@ -1238,6 +1283,7 @@ mod tests {
             records.root.join(format!("{REMOVING_PREFIX}r-9-9-9")),
         )
         .unwrap();
+        assert!(records.check_remove("r-9-9-9").is_err());
         assert!(records.remove("r-9-9-9").is_err());
         assert!(outside.0.join("kept").exists());
     }

@@ -35,11 +35,13 @@ logは利用者が `logs` を明示したときだけ表示し、`start` や `st
 minictr stop --store /path/to/store i-12345
 ```
 
-保存記録は明示的に消すまで `results/` に残る。`minictr record list` は記録を一覧し、`minictr record remove` は一つの記録を削除する。
+保存記録は明示的に消すまで `results/` に残る。`minictr record list` は記録を一覧し、`minictr record remove` は一つの記録を削除し、`minictr record prune` は消せる記録をまとめて削除する。
 
 ```sh
 minictr record list --store /path/to/store
 minictr record remove --store /path/to/store "$id"
+minictr record prune --store /path/to/store
+minictr record prune --store /path/to/store --force
 ```
 
 `record list` はheader行 `RECORD STATE CODE INSTANCE` に続けて、記録IDの文字列順（開始順ではない）に1記録1行のtab区切りを出して0で終わる。
@@ -54,8 +56,15 @@ INSTANCE列に `i-<pid>` が出る記録は、消すと停止対象を辿れな�
 削除は記録directoryを `results/.removing-<記録ID>` へrenameしてIDから外してから中身を消す。
 途中で止まった削除は `record list` に `removing` として出て、同じIDの `record remove` が残りを消して完了させる。
 
+`record prune` は `record remove` が今消す記録、つまりexited・failed・監視役を失ったunknownの記録と、削除が途中で止まった記録をまとめて扱う。
+既定と `--dry-run` は候補の記録IDを文字列順に1行ずつ出すだけで何も消さず、`--force` の指定時だけ候補を消して `<記録ID> removed` を1行ずつ出す。
+runningの記録とINSTANCE列に `i-<pid>` が出る記録は候補にせず、何も出さない。
+`--force` は候補表示を使い回さず、各記録を削除する時点で `record remove` と同じ検査をやり直す。
+一覧の後に別の削除で消えた記録は飛ばす。壊れた記録と削除に失敗した記録は標準エラー出力へ理由を出して残りを続け、最後に125で終わる。
+候補がなければ何も出さずに0で終わり、`results/` 自体を読めない場合は何も出さずに125で終わる。
+
 従来の `minictr run --detach` とps/stopの振る舞いは変更しない。従来の `i-<pid>` に対するstatusはunknownであり、staleを終了code0へ変換しない。
 
 監視役は通常のユーザーprocessで、サービス登録や追加権限を必要としない。起動前のsignalや期限切れは監視役へSIGTERMを送り、既存runtimeによる回収を待つ。SIGKILL・host再起動などで監視役が失われた場合、自動QEMU回収は保証しない。unknownと記録されたINSTANCE、または既存psを確認し、stopで残るstate/payloadを回収する。記録の破損・symlink・他owner・公開permissionは読取失敗として扱う。
 
-内部の保存基盤は [run-recording.md](run-recording.md) を参照。`results/<id>/instance` は起動時の完全stateを保存するowner専用のQEMU関連sidecarで、既存snapshot形式は変更しない。共有logの合計上限は1 MiBで、`logs` も同じ上限で読む。保存記録は `record remove` で明示的に削除し、保持期間による自動削除はまだない。
+内部の保存基盤は [run-recording.md](run-recording.md) を参照。`results/<id>/instance` は起動時の完全stateを保存するowner専用のQEMU関連sidecarで、既存snapshot形式は変更しない。共有logの合計上限は1 MiBで、`logs` も同じ上限で読む。保存記録は `record remove` か `record prune --force` で明示的に削除し、保持期間による自動削除はまだない。
