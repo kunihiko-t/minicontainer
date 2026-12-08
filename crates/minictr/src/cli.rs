@@ -292,7 +292,8 @@ pub struct RunArgs {
 /// `stop` commandの型付き引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StopArgs {
-    /// 停止するinstanceの公開名 (`i-<pid>`)。
+    /// 停止するinstanceの公開名 (`i-<pid>`) か、`start`が返した記録ID
+    /// (`r-<pid>-<token>-<seq>`)。
     pub id: String,
     /// `--store`の指定値。`None`なら環境とHOMEから解決する。
     pub store: Option<PathBuf>,
@@ -340,7 +341,7 @@ pub struct ResolvedRun {
 /// `stop`に必要な不変入力を解決した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedStop {
-    /// 停止するinstanceの公開名。
+    /// 停止するinstanceの公開名か記録ID。
     pub id: String,
     /// bundle storeのroot。
     pub store: PathBuf,
@@ -502,7 +503,7 @@ pub enum CliError {
     UnknownCommand(String),
     /// `run`にimageが与えられなかった。
     MissingImage,
-    /// `stop`にinstance idが与えられなかった。
+    /// `stop`にinstance idも記録IDも与えられなかった。
     MissingStopId,
     /// statusの観測IDがない。
     MissingStatusId,
@@ -512,7 +513,7 @@ pub enum CliError {
     MissingRemoveId,
     /// `logs`や`record remove`の記録IDが`r-<pid>-<token>-<seq>`のcanonicalな形ではない。
     InvalidRecordId(String),
-    /// `stop`のinstance idが`i-<pid>`の形ではない。
+    /// `stop`や`status`のidが`i-<pid>`の形でも記録IDの形でもない。
     InvalidInstanceId(String),
     /// `image build`にimageが与えられなかった。
     MissingBuildImage,
@@ -591,7 +592,9 @@ impl fmt::Display for CliError {
             Self::MissingStatusId => {
                 formatter.write_str("missing observation id for `minictr status`")
             }
-            Self::MissingStopId => formatter.write_str("missing instance id for `minictr stop`"),
+            Self::MissingStopId => {
+                formatter.write_str("missing instance or record id for `minictr stop`")
+            }
             Self::MissingLogsId => formatter.write_str("missing record id for `minictr logs`"),
             Self::MissingRemoveId => {
                 formatter.write_str("missing record id for `minictr record remove`")
@@ -698,7 +701,7 @@ impl std::error::Error for CliError {}
 
 /// 公開command syntax。
 pub fn help() -> &'static str {
-    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] ID\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
 }
 
 /// OS引数からcommandをparseする。
@@ -1313,21 +1316,15 @@ fn parse_record_target(
     Ok((id, store, flagged))
 }
 
-/// 停止構文を再利用し、記録IDだけは構造を保ったまま受理する。
+/// `status`は`stop`と同じ構文で、同じ二種類のIDを受理する。
 fn parse_observation(arguments: Vec<OsString>) -> Result<Command, CliError> {
-    parse_stop_inner(arguments, true)
+    parse_stop(arguments)
 }
 
-/// `stop`の引数をparseする。`--store`と`--timeout-ms`はINSTANCEの前後
-/// どこに置いてもよい。idは`i-<pid>`のcanonicalな形だけを受理する。
+/// `stop`の引数をparseする。`--store`と`--timeout-ms`はIDの前後
+/// どこに置いてもよい。IDは`i-<pid>`か記録ID (`r-<pid>-<token>-<seq>`)
+/// のcanonicalな形だけを受理する。
 fn parse_stop(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
-    parse_stop_inner(arguments, false)
-}
-
-fn parse_stop_inner(
-    arguments: impl IntoIterator<Item = OsString>,
-    observation: bool,
-) -> Result<Command, CliError> {
     let mut id: Option<String> = None;
     let mut store: Option<PathBuf> = None;
     let mut timeout: Option<Duration> = None;
@@ -1378,7 +1375,7 @@ fn parse_stop_inner(
     let Some(id) = id else {
         return Err(CliError::MissingStopId);
     };
-    if !is_instance_id(&id) && !(observation && is_record_id(&id)) {
+    if !is_instance_id(&id) && !is_record_id(&id) {
         return Err(CliError::InvalidInstanceId(id));
     }
     Ok(Command::Stop(StopArgs {
@@ -3035,7 +3032,7 @@ mod tests {
     fn help_names_the_public_run_syntax() {
         assert_eq!(
             help(),
-            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] i-<pid>\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] ID\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
         );
     }
 
@@ -4115,18 +4112,20 @@ mod tests {
         );
     }
 
-    // Catches `stop` accepting only the canonical instance id and the
-    // documented options, in any position.
+    // Catches `stop` accepting only the canonical instance id or record id
+    // and the documented options, in any position.
     #[test]
     fn parses_stop_with_defaults_and_options() {
-        assert_eq!(
-            parse(["stop", "i-42"]),
-            Ok(Command::Stop(StopArgs {
-                id: "i-42".into(),
-                store: None,
-                timeout: Duration::from_secs(2),
-            }))
-        );
+        for id in ["i-42", "r-42-7-0"] {
+            assert_eq!(
+                parse(["stop", id]),
+                Ok(Command::Stop(StopArgs {
+                    id: id.into(),
+                    store: None,
+                    timeout: Duration::from_secs(2),
+                }))
+            );
+        }
         assert_eq!(
             parse([
                 "stop",
@@ -4150,7 +4149,17 @@ mod tests {
     #[test]
     fn rejects_invalid_stop_arguments() {
         assert_eq!(parse(["stop"]), Err(CliError::MissingStopId));
-        for id in ["x-1", "i-", "i-abc", "i-042", "i-99999999999999999"] {
+        for id in [
+            "x-1",
+            "i-",
+            "i-abc",
+            "i-042",
+            "i-99999999999999999",
+            "r-01-2-3",
+            "r-1-0-3",
+            "r-1-2",
+            "../snapshot",
+        ] {
             assert_eq!(
                 parse(["stop", id]),
                 Err(CliError::InvalidInstanceId(id.to_owned())),
@@ -4771,7 +4780,7 @@ mod supervision_tests {
             assert!(parse(&["status", id]).is_err(), "{id}");
         }
         assert!(parse(&["status", "--wait", "--wait", "r-1-2-3"]).is_err());
-        assert!(parse(&["stop", "r-1-2-3"]).is_err());
+        assert!(parse(&["stop", "--wait", "r-1-2-3"]).is_err());
     }
 
     #[test]

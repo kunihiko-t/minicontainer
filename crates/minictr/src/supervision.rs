@@ -661,6 +661,79 @@ fn copy_new(
     Ok(bytes.len())
 }
 
+/// 記録IDの`stop`がQEMUを止めた後、監視役が結果を確定させるまで待つ上限。
+/// 監視役に残る仕事はQEMUの回収と結果の保存だけなので、この期限に届くのは
+/// 異常である。
+const SETTLE_BUDGET: Duration = Duration::from_secs(5);
+
+/// 記録IDの`stop`。記録が起動したQEMUを従来の`stop`と同じ照合と手順で
+/// 止めて回収し、監視役が結果を確定させてから記録IDを出す。終了直後の
+/// `status`は待たずに確定結果を返す。保存結果とlogは消さない。
+///
+/// 止めるのは、記録が起動時に保存したstateと同じ登録だけである。監視役を
+/// 失った記録のQEMUも止め、既に終わったQEMUが残したstateは回収する。
+/// 登録が無い記録（確定済みの記録、旧記録、PIDの再利用で別runの登録へ
+/// 置き換わった記録）には何もせず125で終わる。
+pub fn stop(args: &ResolvedStop, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let stopped = RunRecords::open(&args.store).and_then(|records| {
+        let stopped = stop_record(&records, &args.store, &args.id, args.timeout)?;
+        settle(&records, &args.id, SETTLE_BUDGET, POLL)?;
+        Ok(stopped)
+    });
+    match stopped {
+        Ok((instance, outcome)) => {
+            if outcome == StopOutcome::AlreadyGone {
+                let _ = writeln!(
+                    stderr,
+                    "minictr: instance {instance} was already gone; collected its state"
+                );
+            }
+            let _ = writeln!(stdout, "{}", args.id);
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(stderr, "minictr: {e}");
+            RUNTIME_EXIT
+        }
+    }
+}
+
+/// 記録が登録したQEMUを止め、instance idと停止の結果を返す。
+fn stop_record(
+    records: &RunRecords,
+    store: &Path,
+    id: &str,
+    grace: Duration,
+) -> io::Result<(String, StopOutcome)> {
+    let Some((instance, state)) = records.registered_instance(id)? else {
+        let (state, _) = columns(&records.observe(id)?);
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("記録{id}には止めるQEMUの登録がない（{state}）"),
+        ));
+    };
+    let report = InstanceDir::open(store)
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .stop_registered(&instance, &state, grace)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok((instance, report.outcome))
+}
+
+/// 監視役が記録へ書き込み得なくなるまで待つ。監視役を失った記録はすぐ返る。
+fn settle(records: &RunRecords, id: &str, budget: Duration, poll: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + budget;
+    while records.may_write(id)? {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "QEMUは止めたが、監視役が結果を確定させない",
+            ));
+        }
+        std::thread::sleep(poll);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -878,6 +951,88 @@ mod tests {
         assert_eq!(*script.stdout.0.borrow(), b"hello\n");
         assert!(script.stderr.0.borrow().is_empty());
         assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Running);
+    }
+
+    #[test]
+    fn stop_by_record_collects_its_qemu_and_returns_after_the_supervisor_settles() {
+        let store = LogStore::new("stop");
+        let records = RunRecords::open(&store.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let id = run.id().to_owned();
+        let stop_record = |id: &str| {
+            let args = ResolvedStop {
+                id: id.into(),
+                store: store.0.clone(),
+                timeout: Duration::from_millis(100),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = stop(&args, &mut out, &mut err);
+            (code, out, String::from_utf8(err).unwrap())
+        };
+
+        // QEMUを登録する前の記録には止めるものがない。
+        let (code, out, err) = stop_record(&id);
+        assert_eq!((code, out.as_slice()), (RUNTIME_EXIT, &b""[..]));
+        assert!(err.contains("（running）"), "{err}");
+
+        // 既に終わったQEMUの登録を残したまま、監視役が結果を確定させる前に
+        // 止める。実在しないpidなので、processには触れずに残骸だけを回収する。
+        let payload = std::env::temp_dir().join(format!(
+            "minicontainer-run-stop-record-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&payload).unwrap();
+        let instance = "i-4294967294";
+        let state_file = InstanceDir::open(&store.0)
+            .map(|_| store.0.join("run").join(format!("{instance}.state")))
+            .unwrap();
+        std::fs::write(
+            &state_file,
+            format!(
+                "minicontainer-state-v1\npid=4294967294\ntoken=1\ncomm=dead\nimage=gone\nstarted=0\npayload={}\n",
+                payload.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let state = minicontainer_runtime::InstanceState {
+            pid: 4_294_967_294,
+            token: 1,
+            comm: "dead".into(),
+            image: "gone".into(),
+            started: 0,
+            payload: payload.clone(),
+        };
+        run.registered(instance, &state).unwrap();
+
+        // 監視役は少し後に書き込みをやめる。`stop`はそれまで戻らない。
+        let supervisor = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(run);
+        });
+        let started = Instant::now();
+        let (code, out, err) = stop_record(&id);
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        supervisor.join().unwrap();
+        assert_eq!((code, out), (0, format!("{id}\n").into_bytes()));
+        assert_eq!(
+            err,
+            format!("minictr: instance {instance} was already gone; collected its state\n")
+        );
+        assert!(!payload.exists());
+        assert!(!state_file.exists());
+        assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Unknown);
+
+        // 二度目は止める登録が無い。無い記録は読取失敗として扱う。
+        let (code, out, err) = stop_record(&id);
+        assert_eq!((code, out.as_slice()), (RUNTIME_EXIT, &b""[..]));
+        assert!(err.contains("（unknown）"), "{err}");
+        let (code, out, err) = stop_record("r-1-2-3");
+        assert_eq!((code, out.as_slice()), (RUNTIME_EXIT, &b""[..]));
+        assert!(err.starts_with("minictr: "), "{err}");
     }
 
     #[test]

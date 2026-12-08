@@ -392,6 +392,19 @@ impl RunRecords {
     /// 現boot・登録state・process identityが一致する停止用リンクだけを返す。
     /// 過去のPIDが他のrunへ再利用された場合は表示しない。
     pub fn active_instance(&self, id: &str) -> io::Result<Option<String>> {
+        Ok(self.registered_instance(id)?.and_then(|(instance, state)| {
+            matches!(probe_identity(state.pid), Probe::Found(identity)
+                if identity.running && identity.token == state.token && identity.comm == state.comm)
+            .then_some(instance)
+        }))
+    }
+
+    /// 記録が起動したQEMUのstateがまだ登録されていれば、instance idと
+    /// 起動時に保存したstateを返す。現bootで、登録中のstateが保存した
+    /// stateと同じ場合だけを返し、PIDの再利用で別のrunが同じidへ登録した
+    /// stateは返さない。processの生死は問わないため、QEMUが終わって
+    /// 回収されずに残ったstateも返す。
+    pub fn registered_instance(&self, id: &str) -> io::Result<Option<(String, InstanceState)>> {
         let Some(instance) = self.instance(id)? else {
             return Ok(None);
         };
@@ -414,15 +427,7 @@ impl RunRecords {
             Err(e) => return Err(e),
         };
         let current = InstanceState::parse(&bytes).ok_or_else(invalid)?;
-        Ok(
-            if current == saved
-                && matches!(probe_identity(saved.pid), Probe::Found(identity) if identity.running && identity.token == saved.token && identity.comm == saved.comm)
-            {
-                Some(instance)
-            } else {
-                None
-            },
-        )
+        Ok((current == saved).then_some((instance, saved)))
     }
 
     /// 共有出力を上限付きで読む。firmware診断やtask別streamは提供しない。
@@ -935,13 +940,52 @@ mod tests {
         let file = format!("{id}.state");
         atomic_record_file(&dir, &file, &state.encode()).unwrap();
         assert_eq!(records.active_instance(run.id()).unwrap(), Some(id.clone()));
+        assert_eq!(
+            records.registered_instance(run.id()).unwrap(),
+            Some((id.clone(), state.clone()))
+        );
         state.token += 1;
         atomic_record_file(&dir, &file, &state.encode()).unwrap();
         assert_eq!(records.active_instance(run.id()).unwrap(), None);
+        assert_eq!(records.registered_instance(run.id()).unwrap(), None);
         state.token -= 1;
         state.image = "other-run".into();
         atomic_record_file(&dir, &file, &state.encode()).unwrap();
         assert_eq!(records.active_instance(run.id()).unwrap(), None);
+        assert_eq!(records.registered_instance(run.id()).unwrap(), None);
+        fs::remove_file(dir.join(&file)).unwrap();
+        assert_eq!(records.registered_instance(run.id()).unwrap(), None);
+    }
+
+    // QEMUが終わって回収されずに残ったstateは停止用リンクに出さないが、
+    // 記録IDの`stop`が回収できるよう登録としては返す。
+    #[test]
+    fn a_registration_left_by_a_dead_qemu_is_registered_but_not_active() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let pid = std::process::id();
+        let Probe::Found(identity) = probe_identity(pid) else {
+            panic!("identity");
+        };
+        let state = InstanceState {
+            pid,
+            token: identity.token + 1,
+            comm: identity.comm,
+            image: "hello".into(),
+            started: 1,
+            payload: PathBuf::from("/tmp/minicontainer-run-test"),
+        };
+        let id = format!("i-{pid}");
+        run.registered(&id, &state).unwrap();
+        let dir = temp.0.join("run");
+        private_directory(&dir).unwrap();
+        atomic_record_file(&dir, &format!("{id}.state"), &state.encode()).unwrap();
+        assert_eq!(records.active_instance(run.id()).unwrap(), None);
+        assert_eq!(
+            records.registered_instance(run.id()).unwrap(),
+            Some((id, state))
+        );
     }
 
     #[test]
