@@ -8,7 +8,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const MAGIC: &[u8] = b"minicontainer-result-v1\n";
@@ -343,6 +346,11 @@ impl RunRecords {
     /// 壊れた記録、未知version、欠落fileはerrorであり成功ではない。
     pub fn observe(&self, id: &str) -> io::Result<RecordedObservation> {
         let root = self.directory(id)?;
+        let snapshot = self.load_snapshot(&root, id)?;
+        observe_snapshot(&root, &snapshot)
+    }
+
+    fn load_snapshot(&self, root: &Path, id: &str) -> io::Result<Snapshot> {
         let snapshot = Snapshot::decode(&bounded_file(&root.join("snapshot"), MAX_RECORD)?)?;
         if id
             != format!(
@@ -352,40 +360,17 @@ impl RunRecords {
         {
             return Err(invalid());
         }
-        if let Some(result) = snapshot.result {
-            for (name, length) in [
-                ("stdout.log", snapshot.stdout_len),
-                ("stderr.log", snapshot.stderr_len),
-            ] {
-                if bounded_file(&root.join(name), MAX_LOG)?.len() as u64 != length {
-                    return Err(invalid());
-                }
-            }
-            return Ok(RecordedObservation::Finished(result));
-        }
-        Ok(
-            if !snapshot.abandoned
-                && boot_identity().ok().as_ref() == Some(&snapshot.boot)
-                && matches!(probe_identity(snapshot.pid), Probe::Found(current)
-                    if current.running && snapshot.token != 0 && current.token == snapshot.token && current.comm == snapshot.comm)
-            {
-                RecordedObservation::Running
-            } else {
-                RecordedObservation::Unknown
-            },
-        )
+        Ok(snapshot)
     }
 
     /// QEMU stateへの関連を読む。基盤のみで保存した旧記録には存在しない。
     pub fn instance(&self, id: &str) -> io::Result<Option<String>> {
-        self.observe(id)?;
-        let path = self.directory(id)?.join("instance");
-        let bytes = match bounded_file(&path, 2048) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+        let root = self.directory(id)?;
+        let snapshot = self.load_snapshot(&root, id)?;
+        observe_snapshot(&root, &snapshot)?;
+        let Some(state) = load_linked_state(&root)? else {
+            return Ok(None);
         };
-        let state = linked_state(&bytes)?;
         Ok(Some(format!("i-{}", state.pid)))
     }
 
@@ -405,15 +390,16 @@ impl RunRecords {
     /// stateは返さない。processの生死は問わないため、QEMUが終わって
     /// 回収されずに残ったstateも返す。
     pub fn registered_instance(&self, id: &str) -> io::Result<Option<(String, InstanceState)>> {
-        let Some(instance) = self.instance(id)? else {
+        let root = self.directory(id)?;
+        let snapshot = self.load_snapshot(&root, id)?;
+        observe_snapshot(&root, &snapshot)?;
+        let Some(saved) = load_linked_state(&root)? else {
             return Ok(None);
         };
-        let root = self.directory(id)?;
-        let snapshot = Snapshot::decode(&bounded_file(&root.join("snapshot"), MAX_RECORD)?)?;
+        let instance = format!("i-{}", saved.pid);
         if boot_identity().ok().as_ref() != Some(&snapshot.boot) {
             return Ok(None);
         }
-        let saved = linked_state(&bounded_file(&root.join("instance"), 2048)?)?;
         let state_path = self
             .root
             .parent()
@@ -515,8 +501,12 @@ impl RecordedRun {
             {
                 return Err(invalid());
             }
-            self.stdout.sync_all()?;
-            self.stderr.sync_all()?;
+            if self.snapshot.stdout_len > 0 {
+                self.stdout.sync_all()?;
+            }
+            if self.snapshot.stderr_len > 0 {
+                self.stderr.sync_all()?;
+            }
             atomic_snapshot(&self.root, &self.snapshot)
         };
         if let Err(error) = save() {
@@ -624,6 +614,15 @@ fn bounded_diagnostic(text: &str) -> String {
     text[..end].to_owned()
 }
 fn boot_identity() -> io::Result<String> {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    if let Some(cached) = BOOT_ID.get() {
+        return Ok(cached.clone());
+    }
+    let id = read_boot_identity()?;
+    Ok(BOOT_ID.get_or_init(|| id).clone())
+}
+
+fn read_boot_identity() -> io::Result<String> {
     #[cfg(target_os = "linux")]
     {
         let id = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
@@ -655,6 +654,69 @@ fn boot_identity() -> io::Result<String> {
     {
         Err(invalid())
     }
+}
+
+fn observe_snapshot(root: &Path, snapshot: &Snapshot) -> io::Result<RecordedObservation> {
+    if let Some(result) = snapshot.result.clone() {
+        for (name, length) in [
+            ("stdout.log", snapshot.stdout_len),
+            ("stderr.log", snapshot.stderr_len),
+        ] {
+            verify_bounded_file_len(&root.join(name), MAX_LOG, length)?;
+        }
+        return Ok(RecordedObservation::Finished(result));
+    }
+    Ok(
+        if !snapshot.abandoned
+            && boot_identity().ok().as_ref() == Some(&snapshot.boot)
+            && matches!(probe_identity(snapshot.pid), Probe::Found(current)
+                if current.running && snapshot.token != 0 && current.token == snapshot.token && current.comm == snapshot.comm)
+        {
+            RecordedObservation::Running
+        } else {
+            RecordedObservation::Unknown
+        },
+    )
+}
+
+fn load_linked_state(root: &Path) -> io::Result<Option<InstanceState>> {
+    let path = root.join("instance");
+    let bytes = match bounded_file(&path, 2048) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(linked_state(&bytes)?))
+}
+
+fn open_bounded_file(path: &Path, maximum: usize) -> io::Result<(File, fs::Metadata)> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > maximum as u64 {
+        return Err(invalid());
+    }
+    private_metadata(&meta)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let actual = file.metadata()?;
+    if !actual.is_file() || actual.len() > maximum as u64 {
+        return Err(invalid());
+    }
+    private_metadata(&actual)?;
+    Ok((file, actual))
+}
+
+fn verify_bounded_file_len(path: &Path, maximum: usize, expected: u64) -> io::Result<()> {
+    let (_file, actual) = open_bounded_file(path, maximum)?;
+    if actual.len() != expected {
+        return Err(invalid());
+    }
+    Ok(())
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid or unsafe run record")
@@ -708,31 +770,20 @@ fn bounded_file(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
 /// symlinkでない所有者専用の通常fileを、全体が`maximum` byte以下であることを
 /// 確かめながら`offset` byte目以降だけ読む。
 fn bounded_file_from(path: &Path, maximum: usize, offset: usize) -> io::Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    if !meta.is_file()
-        || meta.file_type().is_symlink()
-        || meta.len() > maximum as u64
-        || offset > maximum
-    {
+    if offset > maximum {
         return Err(invalid());
     }
-    private_metadata(&meta)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = options.open(path)?;
-    let actual = file.metadata()?;
-    if !actual.is_file() || actual.len() < offset as u64 {
+    let (mut file, actual) = open_bounded_file(path, maximum)?;
+    if actual.len() < offset as u64 {
         return Err(invalid());
     }
-    private_metadata(&actual)?;
     file.seek(SeekFrom::Start(offset as u64))?;
-    let mut bytes = Vec::new();
-    file.take((maximum - offset) as u64 + 1)
+    let remaining_max = maximum - offset;
+    let hint = usize::try_from(actual.len() - offset as u64)
+        .unwrap_or(remaining_max)
+        .min(remaining_max);
+    let mut bytes = Vec::with_capacity(hint.saturating_add(1));
+    file.take(remaining_max as u64 + 1)
         .read_to_end(&mut bytes)?;
     if offset + bytes.len() > maximum {
         return Err(invalid());

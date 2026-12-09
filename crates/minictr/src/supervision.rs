@@ -220,13 +220,9 @@ pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write)
                 match input.write(&bundle[offset..]) {
                     Ok(0) => return Err(invalid("監視入力pipeが閉じた")),
                     Ok(n) => offset += n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        std::thread::sleep(POLL)
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        wait_fd_writable(input.as_raw_fd(), deadline)?;
                     }
                     Err(e) => return Err(e),
                 }
@@ -305,6 +301,25 @@ fn drain_control(output: &mut impl Read, control: &mut Control, pid: u32) -> io:
     }
 }
 
+fn wait_fd_writable(fd: std::os::fd::RawFd, deadline: Instant) -> io::Result<()> {
+    let wait = deadline.saturating_duration_since(Instant::now()).min(POLL);
+    let timeout_ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: 有効なpollfd配列1要素を渡して書き込み可能またはtimeoutまで待つ。
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn check_start(deadline: Instant) -> io::Result<()> {
     if CliInterrupts.poll().is_some() {
         return Err(invalid("起動待機が中断された"));
@@ -361,9 +376,6 @@ pub fn status(
         let records = RunRecords::open(&args.store)?;
         loop {
             let observation = records.observe(&args.id)?;
-            let instance = records
-                .active_instance(&args.id)?
-                .unwrap_or_else(|| "-".into());
             let (state, code) = columns(&observation);
             let exit = match observation {
                 RecordedObservation::Running => 0,
@@ -378,10 +390,16 @@ pub fn status(
                 | RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => RUNTIME_EXIT,
             };
             if !wait || state != "running" {
+                let instance = records
+                    .active_instance(&args.id)?
+                    .unwrap_or_else(|| "-".into());
                 writeln!(stdout, "{state}\t{code}\t{instance}")?;
                 return Ok(exit);
             }
             if Instant::now() >= deadline || CliInterrupts.poll().is_some() {
+                let instance = records
+                    .active_instance(&args.id)?
+                    .unwrap_or_else(|| "-".into());
                 writeln!(stdout, "running\t-\t{instance}")?;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,

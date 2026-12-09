@@ -361,11 +361,16 @@ fn start_forwarder<C: ProcessControl>(
             None => Ok(None),
         };
     }
-    let writer = child.take_stdin().ok_or_else(|| {
+    let mut writer = child.take_stdin().ok_or_else(|| {
         RuntimeError::Input(io::Error::other("the backend provides no guest stdin"))
     })?;
-    let input = input.unwrap_or_else(|| Box::new(io::empty()));
-    Ok(Some(StdinForwarder::spawn(writer, input)))
+    match input {
+        Some(input) => Ok(Some(StdinForwarder::spawn(writer, input))),
+        None => {
+            stdin::write_eof_frame(&mut writer).map_err(RuntimeError::Input)?;
+            Ok(None)
+        }
+    }
 }
 
 fn finish_without_child(

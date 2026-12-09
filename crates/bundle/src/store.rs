@@ -264,33 +264,21 @@ fn read_store_file_up_to(
     if metadata.len() > max_len_u64 {
         return Ok(None);
     }
-    let mut file = File::open(canonical)?;
-    if file.metadata()?.len() > max_len_u64 {
+    let file = File::open(canonical)?;
+    let file_len = file.metadata()?.len();
+    if file_len > max_len_u64 {
         return Ok(None);
     }
     let sentinel_len = max_len
         .checked_add(1)
         .ok_or(StoreError::Bundle(BundleError::LengthOverflow))?;
-    let mut bytes = vec![0; sentinel_len];
-    let mut bytes_read = 0;
-    loop {
-        match file.read(&mut bytes[bytes_read..]) {
-            Ok(0) => {
-                bytes.truncate(bytes_read);
-                return Ok(Some(bytes));
-            }
-            Ok(read_len) => {
-                bytes_read = bytes_read
-                    .checked_add(read_len)
-                    .ok_or(StoreError::Bundle(BundleError::LengthOverflow))?;
-                if bytes_read == sentinel_len {
-                    return Ok(None);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
+    let hint = usize::try_from(file_len).unwrap_or(max_len).min(max_len);
+    let mut bytes = Vec::with_capacity(hint.saturating_add(1));
+    file.take(sentinel_len as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > max_len {
+        return Ok(None);
     }
+    Ok(Some(bytes))
 }
 
 fn validate_tag_name(name: &str) -> Result<(), StoreError> {

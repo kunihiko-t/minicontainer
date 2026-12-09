@@ -733,7 +733,7 @@ fn atomic_write(destination: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(error) => return Err(error),
         };
 
-        let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+        let write_result = file.write_all(bytes);
         drop(file);
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temporary);

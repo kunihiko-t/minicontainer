@@ -235,7 +235,8 @@ fn fetch_blob(agent: &ureq::Agent, url: &str, limit: u64, role: &str) -> Result<
             .map_err(|error| registry_io(&error))?;
         let status = response.status().as_u16();
         if status == 200 {
-            if let Some(declared) = response.body().content_length()
+            let declared = response.body().content_length();
+            if let Some(declared) = declared
                 && declared > limit
             {
                 return Err(OciError::TooLarge {
@@ -243,7 +244,13 @@ fn fetch_blob(agent: &ureq::Agent, url: &str, limit: u64, role: &str) -> Result<
                     limit,
                 });
             }
-            return read_bounded(response.body_mut().as_reader(), limit, &current, role);
+            return read_bounded(
+                response.body_mut().as_reader(),
+                limit,
+                declared,
+                &current,
+                role,
+            );
         }
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let location = response
@@ -267,9 +274,18 @@ fn fetch_blob(agent: &ureq::Agent, url: &str, limit: u64, role: &str) -> Result<
 
 /// Reads one response body with a take-one-more sentinel against servers
 /// that lie about Content-Length.
-fn read_bounded(reader: impl Read, limit: u64, url: &str, role: &str) -> Result<Vec<u8>, OciError> {
+fn read_bounded(
+    reader: impl Read,
+    limit: u64,
+    declared_len: Option<u64>,
+    url: &str,
+    role: &str,
+) -> Result<Vec<u8>, OciError> {
     let mut bounded = reader.take(limit + 1);
-    let mut bytes = Vec::new();
+    let hint = declared_len
+        .and_then(|n| usize::try_from(n.min(limit)).ok())
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(hint.saturating_add(1));
     bounded
         .read_to_end(&mut bytes)
         .map_err(|error| registry_failure(&format!("{role} download failed: {error}")))?;

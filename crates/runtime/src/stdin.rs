@@ -12,7 +12,10 @@ use std::{
     thread,
 };
 
-use minios_abi::{control::FrameKind, syscall::MAX_READ_LEN};
+use minios_abi::{
+    control::{FRAME_HEADER_LEN, FrameHeader, FrameKind},
+    syscall::MAX_READ_LEN,
+};
 
 /// `STDIN` frameひとつに載るpayloadの上限。kernelのstagingと同じ大きさに
 /// 合わせ、frameをまたがずに`read`へ届く単位をそろえる。
@@ -85,12 +88,12 @@ impl StdinForwarder {
 
 /// 入力を4 KiB chunkごとに`STDIN` frame化して流し、EOF sentinelで閉じる。
 fn forward<W: Write, R: Read>(writer: &mut W, input: &mut R) -> Report {
-    let mut chunk = vec![0; STDIN_CHUNK];
+    let mut frame = vec![0u8; FRAME_HEADER_LEN + STDIN_CHUNK];
     loop {
-        match input.read(&mut chunk) {
+        match input.read(&mut frame[FRAME_HEADER_LEN..]) {
             Ok(0) => break,
             Ok(len) => {
-                if let Err(report) = write_frame(writer, &chunk[..len]) {
+                if let Err(report) = write_buffered_frame(writer, &mut frame, len) {
                     return report;
                 }
             }
@@ -101,17 +104,41 @@ fn forward<W: Write, R: Read>(writer: &mut W, input: &mut R) -> Report {
             }
         }
     }
-    match write_frame(writer, b"") {
+    match write_eof_frame(writer) {
         Ok(()) => Report::Done,
-        Err(report) => report,
+        Err(error) => Report::Failed(error.kind(), error.to_string()),
     }
 }
 
-/// 一つの`STDIN` frameを書き切る。payloadは常にchunk上限内にある。
-fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<(), Report> {
-    let frame = minicontainer_protocol::encode_frame(FrameKind::Stdin, payload)
-        .expect("stdin chunks never exceed the ABI frame limit");
-    match writer.write_all(&frame) {
+/// 12 byteのEOF sentinel frameだけを書き切る。`BrokenPipe`はguest終了による
+/// 正常完了として扱う。
+pub(crate) fn write_eof_frame<W: Write>(writer: &mut W) -> io::Result<()> {
+    let header = FrameHeader {
+        kind: FrameKind::Stdin,
+        payload_len: 0,
+    }
+    .encode();
+    match writer.write_all(&header) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// headerとpayloadを1つの再利用buffer上で組み立てて書き切る。
+fn write_buffered_frame<W: Write>(
+    writer: &mut W,
+    frame: &mut [u8],
+    payload_len: usize,
+) -> Result<(), Report> {
+    let header = FrameHeader {
+        kind: FrameKind::Stdin,
+        payload_len: u32::try_from(payload_len)
+            .expect("stdin chunks never exceed the ABI frame limit"),
+    }
+    .encode();
+    frame[..FRAME_HEADER_LEN].copy_from_slice(&header);
+    match writer.write_all(&frame[..FRAME_HEADER_LEN + payload_len]) {
         Ok(()) => Ok(()),
         // guestが死んでQEMUがstdinを閉じた — 結果は終了側で決まるため静かに終わる。
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(Report::Done),

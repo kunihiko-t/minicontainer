@@ -11,6 +11,7 @@ pub struct Frame {
 #[derive(Default)]
 pub struct Decoder {
     buffer: Vec<u8>,
+    head: usize,
 }
 
 impl Decoder {
@@ -19,37 +20,33 @@ impl Decoder {
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, ProtocolError> {
-        self.buffer.extend_from_slice(bytes);
-
         let mut frames = Vec::new();
-        let mut consumed = 0;
-
-        while self.buffer.len() - consumed >= FRAME_HEADER_LEN {
-            let header =
-                match FrameHeader::decode(&self.buffer[consumed..consumed + FRAME_HEADER_LEN]) {
-                    Ok(header) => header,
-                    Err(error) => {
-                        self.buffer.clear();
-                        return Err(ProtocolError::Header(error));
-                    }
-                };
-            let payload_len = header.payload_len as usize;
-            let frame_len = FRAME_HEADER_LEN + payload_len;
-
-            if self.buffer.len() - consumed < frame_len {
-                break;
+        if self.head == self.buffer.len() {
+            self.buffer.clear();
+            self.head = 0;
+            let consumed = decode_frames(bytes, &mut frames)?;
+            if consumed < bytes.len() {
+                self.buffer.extend_from_slice(&bytes[consumed..]);
             }
-
-            let payload_start = consumed + FRAME_HEADER_LEN;
-            frames.push(Frame {
-                kind: header.kind,
-                payload: self.buffer[payload_start..payload_start + payload_len].to_vec(),
-            });
-            consumed += frame_len;
+            return Ok(frames);
         }
 
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
+        self.buffer.extend_from_slice(bytes);
+        let consumed = match decode_frames(&self.buffer[self.head..], &mut frames) {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                self.buffer.clear();
+                self.head = 0;
+                return Err(error);
+            }
+        };
+        self.head += consumed;
+        if self.head == self.buffer.len() {
+            self.buffer.clear();
+            self.head = 0;
+        } else if self.head >= self.buffer.len() / 2 {
+            self.buffer.drain(..self.head);
+            self.head = 0;
         }
 
         Ok(frames)
@@ -57,12 +54,34 @@ impl Decoder {
 
     /// UARTの終端で、未完了frameが残っていないことを確認する。
     pub fn finish(&self) -> Result<(), ProtocolError> {
-        if self.buffer.is_empty() {
+        if self.head == self.buffer.len() {
             Ok(())
         } else {
             Err(ProtocolError::TruncatedFrame)
         }
     }
+}
+
+fn decode_frames(bytes: &[u8], frames: &mut Vec<Frame>) -> Result<usize, ProtocolError> {
+    let mut consumed = 0;
+    while bytes.len() - consumed >= FRAME_HEADER_LEN {
+        let header = FrameHeader::decode(&bytes[consumed..consumed + FRAME_HEADER_LEN])
+            .map_err(ProtocolError::Header)?;
+        let payload_len = header.payload_len as usize;
+        let frame_len = FRAME_HEADER_LEN + payload_len;
+
+        if bytes.len() - consumed < frame_len {
+            break;
+        }
+
+        let payload_start = consumed + FRAME_HEADER_LEN;
+        frames.push(Frame {
+            kind: header.kind,
+            payload: bytes[payload_start..payload_start + payload_len].to_vec(),
+        });
+        consumed += frame_len;
+    }
+    Ok(consumed)
 }
 
 /// host→guestのframeをcanonical bytesへ組み立てる。
@@ -74,7 +93,8 @@ pub fn encode_frame(kind: FrameKind, payload: &[u8]) -> Option<Vec<u8>> {
     if payload_len > FRAME_MAX_PAYLOAD_LEN {
         return None;
     }
-    let mut bytes = FrameHeader { kind, payload_len }.encode().to_vec();
+    let mut bytes = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    bytes.extend_from_slice(&FrameHeader { kind, payload_len }.encode());
     bytes.extend_from_slice(payload);
     Some(bytes)
 }
