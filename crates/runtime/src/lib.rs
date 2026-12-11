@@ -516,7 +516,7 @@ mod tests {
         ffi::OsStr,
         fs,
         io::{self, Read, Write},
-        path::PathBuf,
+        path::{Path, PathBuf},
         process::{Child, Command},
         rc::Rc,
         sync::{
@@ -1948,7 +1948,7 @@ mod tests {
             program: sleeper_program.as_os_str(),
         };
         let mut sink = RecordingSink::new(trace.clone()).on_push(move || {
-            make_read_only(&run_dir);
+            replace_dir_with_file(&run_dir);
         });
 
         let error = runtime
@@ -1980,17 +1980,20 @@ mod tests {
         sleeper.wait().unwrap();
     }
 
-    #[cfg(unix)]
-    fn make_read_only(path: &PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mut permissions = fs::metadata(path).unwrap().permissions();
-        permissions.set_mode(0o500);
-        fs::set_permissions(path, permissions).unwrap();
+    /// directoryを同名の空fileへ置き換え、その中のentryを誰も作れず消せなく
+    /// する。rootは権限bitを無視するため、読み取り専用にしても書き込みを
+    /// 拒めないが、pathの途中がfileならrootの操作も`ENOTDIR`で失敗する。
+    /// pushごとに呼ばれるため、二度目以降は何もしない。
+    fn replace_dir_with_file(path: &Path) {
+        if path.is_dir() {
+            fs::remove_dir_all(path).unwrap();
+            fs::write(path, b"").unwrap();
+        }
     }
 
     static NEXT_INSTANCE_ROOT: AtomicU64 = AtomicU64::new(0);
 
-    /// store rootのscratch directory。dropで権限を戻してから消す。
+    /// store rootのscratch directory。dropで消す。
     struct InstanceTemp(PathBuf);
 
     impl InstanceTemp {
@@ -2007,17 +2010,6 @@ mod tests {
 
     impl Drop for InstanceTemp {
         fn drop(&mut self) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                for path in [self.0.join("run"), self.0.clone()] {
-                    if let Ok(metadata) = fs::metadata(&path) {
-                        let mut permissions = metadata.permissions();
-                        permissions.set_mode(0o700);
-                        let _ = fs::set_permissions(&path, permissions);
-                    }
-                }
-            }
             let _ = fs::remove_dir_all(&self.0);
         }
     }

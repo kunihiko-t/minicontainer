@@ -24,6 +24,8 @@ Rustは1.98.0 stableの完全一致を要求する。
 書式、文書link、公開条件、crateごとのClippyと単体試験、固定seedのbounded fuzz smoke、同梱ゲストのbuild、workspace build、実QEMU end-to-end検証を20段階で順に実行し、最初の失敗で停止する。
 QEMUを使わない確認には、最終段階を除く19段階の`cargo xtask check-host`を使う。
 依存解決を伴うphaseはすべて`--locked`で実行する。
+gateはroot以外のuserで実行する。
+単体試験の一部はstoreのdirectoryを読み取り専用にして削除の失敗を起こすが、rootは権限bitを無視するため、その試験はroot以外での実行を求めて失敗する。
 
 CIはUbuntu 24.04で`setup`と`check`、Apple SiliconのmacOSで`check-host`を実行する。
 変更後は手元でgateを通してから共有する。
