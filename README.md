@@ -204,7 +204,7 @@ cargo run -p minictr --locked -- image import --store "$STORE" hello-copy ./hell
 
 ## コマンドと終了コード
 
-`minictr`が実装するコマンドは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`record prune`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
+`minictr`が実装するコマンドは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`record prune`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image tag`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
 構文と解決の詳細は[第9章](docs/guide/09-minictr-run.md)を参照する。
 
 ```text
@@ -224,6 +224,7 @@ usage: minictr image import [--store PATH] IMAGE FILE
 usage: minictr image export [--store PATH] IMAGE --output PATH
 usage: minictr image list [--store PATH]
 usage: minictr image inspect [--store PATH] IMAGE
+usage: minictr image tag [--store PATH] SOURCE TARGET
 usage: minictr image remove [--store PATH] IMAGE
 usage: minictr image prune [--store PATH] [--dry-run] [--force]
 usage: minictr image export-oci [--store PATH] IMAGE --output DIR
@@ -251,8 +252,10 @@ scriptが依存してよいのは終了コードと標準出力の契約行だ�
 `image import`は配布されたMiniBundleファイルを検証してから同じ形で登録し、manifestの名前は書き換えない。
 `image export`はタグまたは`sha256:`付きdigestで解決したbundleを検証して`--output`へ書き出す。出力先の上書きはしない。
 `image list`はタグの一覧、`image inspect`は`tag`、`name`、`digest`、`args`、`elf-bytes`の5行を出す。
+`image tag`はタグまたは`sha256:`付きdigestで解決したimageへ別のタグを付けて`TARGET sha256:<digest>`と出す。既存のTARGETは置き換える。
 `image remove`は指定タグだけを削除して`IMAGE removed`と出し、blobと他のタグは保持する。
 `image prune`は未参照blobの検出だけが既定動作であり、`--force`の指定時だけ削除する。削除前に参照を再確認し、部分失敗は個別に報告する。
+誤って外したタグは、`--force`で削除する前なら、`image prune`が出すdigestを`image tag`へ渡して付け直せる。
 
 `image export-oci`はstoreのimageをOCI Image Layoutのdirectoryへ書き出し、`image import-oci`はlayoutを検証してstoreへ登録する。
 `image pull-oci`はregistryからdigest pinで匿名pullし、指定したタグで登録する。

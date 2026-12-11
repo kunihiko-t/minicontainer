@@ -35,6 +35,7 @@ timeout、QEMU失敗、guest failure、protocol破損、実行中のSIGINT/SIGTE
 - `runtime session failed: QEMU exited unsuccessfully`を含む行はExit後のQEMU非0終了である。
 - `run interrupted by SIGINT`または`run interrupted by SIGTERM`を含む行はhostが受け取ったsignalによる中断である。
 - `instance state failed`を含む行はinstance stateの記録または削除の失敗である。storeの`run/`の権限とsymlinkを確認する。
+- `tag ... does not exist`を含む行は、`run`、`image export`、`image inspect`、`image tag`などへ渡したtagがstoreにないことを示す。`image list`で登録済みのtagを確認する。`image remove`で外したtagは、`image prune --force`の前なら`image prune`が出すdigestを`image tag`へ渡して付け直せる。
 - `QEMU exited before the guest was ready`を含む行はdetached runのhandshake失敗である。`qemu:`以降に`qemu.log`の末尾が続くことがあり、payload directoryとstate fileは回収済みである。
 - `instance ... is not registered`を含む行は`stop`がstate fileを見つけられなかったことを示す。既に停止済みか、記録されていない。
 - `instance ... state is corrupt`を含む行はidentity照合を信頼できないため、`stop`がprocessにもfileにも触れなかったことを示す。
