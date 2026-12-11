@@ -16,7 +16,7 @@ mod registry;
 
 pub use error::OciError;
 pub use export::{ExportedLayout, export_bundle};
-pub use import::import_bundle;
+pub use import::{import_bundle, import_bundle_with};
 pub use registry::{PullOptions, Reference, parse_reference, pull_bundle};
 
 /// `oci-layout`が宣言するlayout版。

@@ -30,21 +30,48 @@ pub(crate) struct Blob {
 /// and re-export reproduces the same layer blob.
 pub fn import_bundle(dir: &Path) -> Result<Vec<u8>, OciError> {
     let root = canonical_root(dir)?;
-    let layout = read_layout_file(dir, &root, Path::new("oci-layout"), MAX_JSON_LEN)?;
+    import_bundle_with(dir, |relative, limit| {
+        read_layout_file(dir, &root, relative, limit)
+    })
+}
+
+/// Imports one layout whose files come from `read` instead of a directory,
+/// with the same verification as [`import_bundle`].
+///
+/// `read` receives a path relative to the layout root (`oci-layout`,
+/// `index.json`, or `blobs/sha256/<hex>`) and the size limit for that file.
+/// `dir` only labels the paths in errors. A file over its limit is rejected
+/// even when `read` returns it. The fuzz harness feeds in-memory layouts
+/// through this entry.
+pub fn import_bundle_with(
+    dir: &Path,
+    read: impl Fn(&Path, u64) -> Result<Vec<u8>, OciError>,
+) -> Result<Vec<u8>, OciError> {
+    let read = |relative: &Path, limit: u64| {
+        let bytes = read(relative, limit)?;
+        if bytes.len() as u64 > limit {
+            return Err(OciError::TooLarge {
+                path: dir.join(relative),
+                limit,
+            });
+        }
+        Ok(bytes)
+    };
+    let layout = read(Path::new("oci-layout"), MAX_JSON_LEN)?;
     require_layout_version(&layout)?;
-    let index = read_layout_file(dir, &root, Path::new("index.json"), MAX_JSON_LEN)?;
+    let index = read(Path::new("index.json"), MAX_JSON_LEN)?;
     let index = parse_json(&index)?;
     let entry = single_entry(&index, "manifests")?;
     require_media_type(entry, MEDIA_TYPE_MANIFEST, "manifest")?;
     require_platform(entry)?;
-    let manifest = read_blob(dir, &root, entry, MAX_JSON_LEN, "manifest")?;
+    let manifest = read_blob(dir, &read, entry, MAX_JSON_LEN, "manifest")?;
     let manifest_value = parse_json(&manifest.bytes)?;
 
     let config_entry = manifest_value
         .get("config")
         .ok_or_else(|| shape("manifest is missing config"))?;
     require_media_type(config_entry, MEDIA_TYPE_CONFIG, "config")?;
-    let config = read_blob(dir, &root, config_entry, MAX_JSON_LEN, "config")?;
+    let config = read_blob(dir, &read, config_entry, MAX_JSON_LEN, "config")?;
 
     let layers = manifest_value
         .get("layers")
@@ -59,7 +86,7 @@ pub fn import_bundle(dir: &Path) -> Result<Vec<u8>, OciError> {
     require_media_type(&layers[0], MEDIA_TYPE_LAYER, "layer")?;
     let layer = read_blob(
         dir,
-        &root,
+        &read,
         &layers[0],
         minicontainer_bundle::MAX_BUNDLE_LEN,
         "layer",
@@ -160,7 +187,7 @@ fn require_platform(entry: &JsonValue) -> Result<(), OciError> {
 /// Reads one descriptor blob with size-then-digest verification.
 fn read_blob(
     dir: &Path,
-    root: &Path,
+    read: &impl Fn(&Path, u64) -> Result<Vec<u8>, OciError>,
     entry: &JsonValue,
     limit: u64,
     role: &str,
@@ -182,7 +209,7 @@ fn read_blob(
     let hex =
         decode_digest(digest).ok_or_else(|| shape(&format!("{role} digest is not sha256 hex")))?;
     let relative = PathBuf::from(format!("blobs/sha256/{hex}"));
-    let bytes = read_layout_file(dir, root, &relative, limit)?;
+    let bytes = read(&relative, limit)?;
     let actual_size = bytes.len() as u64;
     if actual_size != expected_size {
         return Err(OciError::SizeMismatch {
@@ -622,6 +649,59 @@ mod tests {
             Err(OciError::ConfigMismatch { .. })
         ));
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn import_with_reads_an_in_memory_layout() {
+        let root = fixture_root();
+        let layout = golden_layout(&root);
+        let blob = |digest: &str| PathBuf::from(format!("blobs/sha256/{digest}"));
+        let expected_reads = vec![
+            (PathBuf::from("oci-layout"), MAX_JSON_LEN),
+            (PathBuf::from("index.json"), MAX_JSON_LEN),
+            (blob(MANIFEST_DIGEST), MAX_JSON_LEN),
+            (blob(CONFIG_DIGEST), MAX_JSON_LEN),
+            (blob(LAYER_DIGEST), minicontainer_bundle::MAX_BUNDLE_LEN),
+        ];
+        let files: std::collections::BTreeMap<PathBuf, Vec<u8>> = expected_reads
+            .iter()
+            .map(|(relative, _)| {
+                let bytes = fs::read(layout.join(relative)).expect("layout file");
+                (relative.clone(), bytes)
+            })
+            .collect();
+        fs::remove_dir_all(&root).expect("cleanup");
+        let reads = std::cell::RefCell::new(Vec::new());
+
+        let restored = import_bundle_with(Path::new("memory"), |relative, limit| {
+            reads.borrow_mut().push((relative.to_owned(), limit));
+            files
+                .get(relative)
+                .cloned()
+                .ok_or_else(|| OciError::Layout {
+                    path: relative.to_owned(),
+                    message: "absent".to_owned(),
+                })
+        })
+        .expect("in-memory layout imports");
+
+        assert_eq!(restored, golden_bundle());
+        assert_eq!(reads.into_inner(), expected_reads);
+    }
+
+    #[test]
+    fn import_with_rejects_a_file_over_its_limit_even_when_read_returns_it() {
+        let oversized = vec![b' '; MAX_JSON_LEN as usize + 1];
+
+        let result = import_bundle_with(Path::new("memory"), |_, _| Ok(oversized.clone()));
+
+        assert_eq!(
+            result,
+            Err(OciError::TooLarge {
+                path: PathBuf::from("memory/oci-layout"),
+                limit: MAX_JSON_LEN,
+            })
+        );
     }
 
     #[test]
