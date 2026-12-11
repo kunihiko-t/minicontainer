@@ -27,10 +27,11 @@ use cli::{
     Command, Environ, ImageCommand, RealEnv, RecordCommand, ResolvedBuild, ResolvedDoctor,
     ResolvedExport, ResolvedExportOci, ResolvedImport, ResolvedImportOci, ResolvedInspect,
     ResolvedList, ResolvedPrune, ResolvedPs, ResolvedPullOci, ResolvedRemove, ResolvedRun,
-    ResolvedStop, VERSION, help, parse_os, resolve, resolve_build, resolve_build_multi,
-    resolve_doctor, resolve_export, resolve_export_oci, resolve_import, resolve_import_oci,
-    resolve_inspect, resolve_list, resolve_logs, resolve_prune, resolve_ps, resolve_pull_oci,
-    resolve_record_list, resolve_record_prune, resolve_record_remove, resolve_remove, resolve_stop,
+    ResolvedStop, ResolvedTag, VERSION, help, parse_os, resolve, resolve_build,
+    resolve_build_multi, resolve_doctor, resolve_export, resolve_export_oci, resolve_import,
+    resolve_import_oci, resolve_inspect, resolve_list, resolve_logs, resolve_prune, resolve_ps,
+    resolve_pull_oci, resolve_record_list, resolve_record_prune, resolve_record_remove,
+    resolve_remove, resolve_stop, resolve_tag,
 };
 
 /// usage errorのprocess終了code。
@@ -231,6 +232,17 @@ pub fn real_main(
                     }
                 };
                 inspect_resolved(&resolved, &RealStore, stdout, stderr)
+            }
+            ImageCommand::Tag(args) => {
+                let resolved = match resolve_tag(&args, env) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        let _ = writeln!(stderr, "minictr: {error}");
+                        let _ = writeln!(stderr, "{help}", help = help());
+                        return USAGE_EXIT;
+                    }
+                };
+                tag_resolved(&resolved, &RealStore, stdout, stderr)
             }
             ImageCommand::Remove(args) => {
                 let resolved = match resolve_remove(&args, env) {
@@ -491,6 +503,53 @@ impl From<StoreError> for ExportError {
 impl From<minicontainer_bundle::BundleError> for ExportError {
     fn from(error: minicontainer_bundle::BundleError) -> Self {
         Self::Store(minicontainer_bundle::StoreError::Bundle(error))
+    }
+}
+
+impl From<InvalidDigestRef> for ExportError {
+    fn from(error: InvalidDigestRef) -> Self {
+        Self::InvalidDigest(error.0)
+    }
+}
+
+/// image tag失敗の公開分類。
+#[derive(Debug)]
+pub enum TagError {
+    /// SOURCEのdigest指定の形式が不正である。
+    InvalidDigest(String),
+    /// store操作が失敗した。
+    Store(minicontainer_bundle::StoreError),
+}
+
+impl std::fmt::Display for TagError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDigest(image) => write!(
+                formatter,
+                "invalid digest `{image}`; expected sha256:<64 lowercase hex digits>"
+            ),
+            Self::Store(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl From<StoreError> for TagError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Store(error) => Self::Store(error),
+        }
+    }
+}
+
+impl From<minicontainer_bundle::BundleError> for TagError {
+    fn from(error: minicontainer_bundle::BundleError) -> Self {
+        Self::Store(minicontainer_bundle::StoreError::Bundle(error))
+    }
+}
+
+impl From<InvalidDigestRef> for TagError {
+    fn from(error: InvalidDigestRef) -> Self {
+        Self::InvalidDigest(error.0)
     }
 }
 
@@ -1267,6 +1326,38 @@ pub fn remove_resolved(
     0
 }
 
+/// 解決済み`image tag`を実行し、process終了codeを返す。
+pub fn tag_resolved(
+    resolved: &ResolvedTag,
+    store: &dyn ImageStore,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let digest = match tag_image(resolved, store) {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = writeln!(stderr, "minictr: {error}");
+            return RUNTIME_EXIT;
+        }
+    };
+    if let Err(error) = writeln!(
+        stdout,
+        "{target} sha256:{digest}",
+        target = resolved.target,
+        digest = format_digest(digest)
+    ) {
+        let _ = writeln!(stderr, "minictr: failed to write stdout: {error}");
+        return RUNTIME_EXIT;
+    }
+    // `main` ends with `process::exit`, which skips destructors, so a piped
+    // success line must be flushed explicitly before reporting success.
+    if let Err(error) = stdout.flush() {
+        let _ = writeln!(stderr, "minictr: failed to flush stdout: {error}");
+        return RUNTIME_EXIT;
+    }
+    0
+}
+
 /// 解決済み`image prune`を実行し、process終了codeを返す。`--force`の
 /// ない呼び出しは候補の表示だけで削除しない。
 pub fn prune_resolved(
@@ -1602,15 +1693,34 @@ enum ImageRef<'a> {
     Digest([u8; 32]),
 }
 
+/// `sha256:`で始まるが64桁の小文字16進数を続けないIMAGE。
+#[derive(Debug)]
+pub struct InvalidDigestRef(String);
+
 /// IMAGEをtagまたはdigest指定に分ける。`sha256:`接頭辞のない64桁は
 /// digestではなくtagとして扱う。
-fn split_image_ref(image: &str) -> Result<ImageRef<'_>, ExportError> {
+fn split_image_ref(image: &str) -> Result<ImageRef<'_>, InvalidDigestRef> {
     let Some(encoded) = image.strip_prefix("sha256:") else {
         return Ok(ImageRef::Tag(image));
     };
-    let digest =
-        parse_digest(encoded).ok_or_else(|| ExportError::InvalidDigest(image.to_owned()))?;
+    let digest = parse_digest(encoded).ok_or_else(|| InvalidDigestRef(image.to_owned()))?;
     Ok(ImageRef::Digest(digest))
+}
+
+/// tagまたはdigest指定のIMAGEを、storeが検証したbundle bytesとして返す。
+fn resolve_image_ref<E>(
+    store: &dyn ImageStore,
+    store_root: &Path,
+    image: &str,
+) -> Result<Vec<u8>, E>
+where
+    E: From<InvalidDigestRef> + From<StoreError>,
+{
+    let bytes = match split_image_ref(image)? {
+        ImageRef::Tag(name) => store.resolve(store_root, name)?,
+        ImageRef::Digest(digest) => store.resolve_digest(store_root, digest)?,
+    };
+    Ok(bytes)
 }
 
 /// bundleの解決、出力先の存在確認、atomic書き出しを順に行う。解決に
@@ -1619,12 +1729,19 @@ fn export_and_write(
     resolved: &ResolvedExport,
     store: &dyn ImageStore,
 ) -> Result<[u8; 32], ExportError> {
-    let bytes = match split_image_ref(&resolved.image)? {
-        ImageRef::Tag(name) => store.resolve(&resolved.store, name)?,
-        ImageRef::Digest(digest) => store.resolve_digest(&resolved.store, digest)?,
-    };
+    let bytes = resolve_image_ref::<ExportError>(store, &resolved.store, &resolved.image)?;
     write_output_file(&resolved.output, &bytes)?;
     Ok(parse(&bytes)?.header.digest)
+}
+
+/// SOURCEを検証済みbundleとして解決してから、そのdigestへTARGETを付ける。
+/// 解決に失敗したらstoreを変えない。既存のTARGETは`image import`と同じく
+/// atomicに置き換える。
+fn tag_image(resolved: &ResolvedTag, store: &dyn ImageStore) -> Result<[u8; 32], TagError> {
+    let bytes = resolve_image_ref::<TagError>(store, &resolved.store, &resolved.source)?;
+    let digest = parse(&bytes)?.header.digest;
+    store.tag(&resolved.store, &resolved.target, digest)?;
+    Ok(digest)
 }
 
 /// 既存の出力先を拒否してからatomicに書き出す。
@@ -5357,6 +5474,308 @@ mod tests {
                 &mut FlushFailingWriter {
                     buffered: Vec::new(),
                     message: "remove flush broken",
+                },
+                &mut stderr,
+            ),
+            RUNTIME_EXIT
+        );
+        assert!(String::from_utf8_lossy(&stderr).contains("failed to flush stdout"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn resolved_tag(source: &str, target: &str, store: &Path) -> ResolvedTag {
+        ResolvedTag {
+            source: source.to_owned(),
+            target: target.to_owned(),
+            store: store.to_path_buf(),
+        }
+    }
+
+    /// Runs `minictr image tag --store <root> <source> <target>` through
+    /// the public entry point and returns the exit code and both streams.
+    fn run_image_tag(root: &Path, source: &str, target: &str) -> (i32, Vec<u8>, Vec<u8>) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = real_main(
+            [
+                OsString::from("image"),
+                OsString::from("tag"),
+                OsString::from("--store"),
+                root.as_os_str().to_owned(),
+                OsString::from(source),
+                OsString::from(target),
+            ],
+            &UnusedEnv,
+            &mut stdout,
+            &mut stderr,
+        );
+        (code, stdout, stderr)
+    }
+
+    /// The digest that `remove_fixture` tags as both `first` and `second`.
+    fn fixture_digest(root: &Path) -> [u8; 32] {
+        Store::new(root)
+            .unwrap()
+            .list_tags()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.name == "first")
+            .unwrap()
+            .digest
+    }
+
+    // Catches wiring `image tag` to anything but pointing a new tag at the
+    // resolved digest, or printing anything but the stable success line.
+    #[test]
+    fn image_tag_adds_a_tag_through_the_public_cli() {
+        let root = temp_remove_root("tag-cli");
+        remove_fixture(&root);
+        let digest = fixture_digest(&root);
+
+        let (code, stdout, stderr) = run_image_tag(&root, "first", "third");
+
+        assert_eq!(code, 0, "stderr was {:?}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            stdout,
+            format!("third sha256:{}\n", format_digest(digest)).into_bytes()
+        );
+        assert!(stderr.is_empty());
+        let store = Store::new(&root).unwrap();
+        assert_eq!(
+            store.resolve("third").unwrap(),
+            store.resolve("first").unwrap()
+        );
+        assert!(store.resolve("second").is_ok());
+        assert_eq!(
+            std::fs::read_dir(root.join("images/sha256"))
+                .unwrap()
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches losing the way back after `image remove`: until `image prune
+    // --force` deletes the blob, its digest can be tagged again, and the
+    // blob then stops being a prune candidate.
+    #[test]
+    fn image_tag_restores_a_removed_tag_from_its_digest() {
+        let root = temp_remove_root("tag-restore");
+        remove_fixture(&root);
+        let digest = fixture_digest(&root);
+        let store = Store::new(&root).unwrap();
+        store.remove_tag("first").unwrap();
+        store.remove_tag("second").unwrap();
+        assert_eq!(store.orphans().unwrap(), vec![digest]);
+        let reference = format!("sha256:{}", format_digest(digest));
+
+        let (code, stdout, stderr) = run_image_tag(&root, &reference, "restored");
+
+        assert_eq!(code, 0, "stderr was {:?}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            stdout,
+            format!("restored sha256:{}\n", format_digest(digest)).into_bytes()
+        );
+        assert!(stderr.is_empty());
+        assert!(store.orphans().unwrap().is_empty());
+        assert!(store.resolve("restored").is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches refusing an existing TARGET, changing it in place, or leaving
+    // a temporary file beside it: an existing tag is replaced atomically,
+    // like `image import` does.
+    #[test]
+    fn image_tag_replaces_an_existing_target() {
+        let root = temp_remove_root("tag-replace");
+        remove_fixture(&root);
+        let digest = fixture_digest(&root);
+        let store = Store::new(&root).unwrap();
+        let other = build(ImageSpec {
+            name: "b",
+            args: &[],
+            elf: b"OTHER",
+        })
+        .unwrap();
+        let other_digest = store.import(&other).unwrap();
+        store.tag("other", other_digest).unwrap();
+
+        let (code, stdout, stderr) = run_image_tag(&root, "first", "other");
+
+        assert_eq!(code, 0, "stderr was {:?}", String::from_utf8_lossy(&stderr));
+        assert_eq!(
+            stdout,
+            format!("other sha256:{}\n", format_digest(digest)).into_bytes()
+        );
+        assert_eq!(
+            store.resolve("other").unwrap(),
+            store.resolve("first").unwrap()
+        );
+        assert_eq!(store.orphans().unwrap(), vec![other_digest]);
+        let mut names: Vec<String> = std::fs::read_dir(root.join("tags"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["first", "other", "second"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches accepting a malformed digest SOURCE, or treating a bare hex
+    // SOURCE as a digest, and tagging anything when SOURCE does not resolve.
+    #[test]
+    fn image_tag_rejects_sources_that_do_not_resolve() {
+        let root = temp_remove_root("tag-bad-source");
+        remove_fixture(&root);
+        let hex = format_digest(fixture_digest(&root));
+        let cases = [
+            (
+                "sha256:abc".to_owned(),
+                "invalid digest `sha256:abc`".to_owned(),
+            ),
+            (
+                format!("sha256:{}", hex.to_uppercase()),
+                "invalid digest".to_owned(),
+            ),
+            (hex.clone(), format!("tag `{hex}` does not exist")),
+            (
+                "absent".to_owned(),
+                "tag `absent` does not exist".to_owned(),
+            ),
+            (
+                format!("sha256:{}", "00".repeat(32)),
+                "store filesystem operation failed".to_owned(),
+            ),
+        ];
+        for (source, expected) in cases {
+            let (code, stdout, stderr) = run_image_tag(&root, &source, "copy");
+
+            assert_eq!(code, RUNTIME_EXIT, "source {source}");
+            assert!(stdout.is_empty(), "source {source}");
+            let stderr = String::from_utf8_lossy(&stderr);
+            assert!(
+                stderr.contains(&expected),
+                "source {source}: stderr was {stderr:?}"
+            );
+            assert!(!root.join("tags/copy").exists(), "source {source}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches writing a TARGET that is not a plain tag name, such as a path
+    // or a digest-looking name that later lookups would misread.
+    #[test]
+    fn image_tag_rejects_invalid_target_names() {
+        let root = temp_remove_root("tag-bad-target");
+        remove_fixture(&root);
+        let digest = fixture_digest(&root);
+        let digest_name = format!("sha256:{}", format_digest(digest));
+        for (target, expected) in [
+            ("../escape", "invalid store tag"),
+            ("..", "path traversal"),
+            ("with space", "invalid store tag"),
+            (digest_name.as_str(), "invalid store tag"),
+        ] {
+            let (code, stdout, stderr) = run_image_tag(&root, "first", target);
+
+            assert_eq!(code, RUNTIME_EXIT, "target {target}");
+            assert!(stdout.is_empty(), "target {target}");
+            let stderr = String::from_utf8_lossy(&stderr);
+            assert!(
+                stderr.contains(expected),
+                "target {target}: stderr was {stderr:?}"
+            );
+        }
+        assert!(!root.join("escape").exists());
+        let tags = Store::new(&root).unwrap().list_tags().unwrap();
+        assert_eq!(tags.len(), 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches tagging bytes that no longer match their digest.
+    #[test]
+    fn image_tag_refuses_a_corrupt_source_blob() {
+        let root = temp_remove_root("tag-corrupt");
+        remove_fixture(&root);
+        let digest = fixture_digest(&root);
+        let blob = root.join(format!("images/sha256/{}.mcb", format_digest(digest)));
+        let mut corrupted = std::fs::read(&blob).unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        std::fs::write(&blob, &corrupted).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = tag_resolved(
+            &resolved_tag("first", "copy", &root),
+            &RealStore,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(code, RUNTIME_EXIT);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("digest"),
+            "stderr was {:?}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(!root.join("tags/copy").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches a missing HOME reaching the store as a host error instead of
+    // the usage error every other image command reports.
+    #[test]
+    fn image_tag_maps_a_missing_default_store_to_usage_error() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = real_main(
+            [
+                OsString::from("image"),
+                OsString::from("tag"),
+                OsString::from("hello"),
+                OsString::from("copy"),
+            ],
+            &UnusedEnv,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(code, USAGE_EXIT);
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("usage: minictr run"));
+    }
+
+    // Catches ignoring a broken stdout pipe or flush and exiting zero.
+    #[test]
+    fn maps_tag_output_failures_to_host_errors() {
+        let root = temp_remove_root("tag-output-fail");
+        remove_fixture(&root);
+
+        let mut stderr = Vec::new();
+        assert_eq!(
+            tag_resolved(
+                &resolved_tag("first", "third", &root),
+                &RealStore,
+                &mut FailingWriter {
+                    message: "tag write broken",
+                },
+                &mut stderr,
+            ),
+            RUNTIME_EXIT
+        );
+        assert!(String::from_utf8_lossy(&stderr).contains("failed to write stdout"));
+
+        let mut stderr = Vec::new();
+        assert_eq!(
+            tag_resolved(
+                &resolved_tag("first", "fourth", &root),
+                &RealStore,
+                &mut FlushFailingWriter {
+                    buffered: Vec::new(),
+                    message: "tag flush broken",
                 },
                 &mut stderr,
             ),

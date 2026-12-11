@@ -1811,6 +1811,23 @@ fn run_cli_surface(minictr: &Path, workspace: &Path) -> Result<(), E2EError> {
         &format!("{E2E_IMAGE}\tsha256:{digest}"),
     )?;
 
+    let stdout = run_checked(
+        minictr,
+        &minictr_image_args(
+            &store.path,
+            "tag",
+            &[OsString::from(E2E_IMAGE), OsString::from("alias")],
+        ),
+        None,
+        &[],
+        COMMAND_TIMEOUT,
+    )?;
+    check_cli_output(
+        "cli surface image tag",
+        &stdout,
+        &format!("alias sha256:{digest}"),
+    )?;
+
     let export_dir = TempDir::create("minictr-e2e-export-")?;
     let export_file = export_dir.path().join("hello.mcb");
     let stdout = run_checked(
@@ -1896,6 +1913,54 @@ fn run_cli_surface(minictr: &Path, workspace: &Path) -> Result<(), E2EError> {
         "cli surface image prune",
         &stdout,
         &format!("sha256:{digest}"),
+    )?;
+
+    // `--force`の前なら、pruneが出したdigestへtagを付け直してblobを
+    // 参照へ戻せる。付け直したblobはpruneの候補から外れる。
+    let stdout = run_checked(
+        minictr,
+        &minictr_image_args(
+            &second.path,
+            "tag",
+            &[
+                OsString::from(format!("sha256:{digest}")),
+                OsString::from("restored"),
+            ],
+        ),
+        None,
+        &[],
+        COMMAND_TIMEOUT,
+    )?;
+    check_cli_output(
+        "cli surface image tag by digest",
+        &stdout,
+        &format!("restored sha256:{digest}"),
+    )?;
+    let stdout = run_checked(
+        minictr,
+        &minictr_image_args(&second.path, "prune", &[]),
+        None,
+        &[],
+        COMMAND_TIMEOUT,
+    )?;
+    if !stdout.is_empty() {
+        return Err(E2EError::UnexpectedRun {
+            case: "cli surface image prune after tag",
+            expected: "no prune candidates".to_owned(),
+            actual: format!("output {:?}", String::from_utf8_lossy(&stdout)),
+        });
+    }
+    let stdout = run_checked(
+        minictr,
+        &minictr_image_args(&second.path, "remove", &[OsString::from("restored")]),
+        None,
+        &[],
+        COMMAND_TIMEOUT,
+    )?;
+    check_cli_output(
+        "cli surface image remove after tag",
+        &stdout,
+        "restored removed",
     )?;
     run_checked(
         minictr,

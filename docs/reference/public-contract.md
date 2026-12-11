@@ -27,6 +27,7 @@ command名と引数構文は`minictr help`のusage行が正であり、tracked M
 | `image list` | 登録済みimageを列挙する | 実QEMU E2Eのcli surface pass、unit test |
 | `image build-multi` | 入力順にmanifest v2のbundleを構築して登録する | CLI unit test、候補kernelの実QEMU E2E |
 | `image inspect` | imageのdigestとmanifest情報を出す | 実QEMU E2E、CI OCI step、unit test |
+| `image tag` | tagか`sha256:`付きdigestで解決した検証済みimageへ別のtagを付け、`TARGET sha256:<hex>`を出す。解決できなければstoreを変えない | 実QEMU E2Eのcli surface pass、unit test |
 | `image remove` | imageをstoreから消す | 実QEMU E2Eのcli surface pass、unit test |
 | `image prune` | 参照されないimageを消す。`--dry-run`と`--force`を持つ | 実QEMU E2Eのcli surface pass、unit test |
 | `image export-oci` | storeのbundleをOCI layoutへbyte一致で出す | CI OCI interop step (oras/skopeo往復、byte一致の`cmp`)、unit test |
@@ -127,7 +128,7 @@ QEMUは固定引数のprocess groupで起動し、SIGINTとSIGTERMを転送す�
 READMEとguideに記した`minictr` commandは、次の2経路で実行可能性を担保する。
 
 - `cli.rs`の`documented_commands_match_the_public_help_surface`が、tracked Markdownの全command記述を`help()`のusage行と双方向に照合する。記述のないcommand、綴りの違うcommandを機械的に検出する。
-- 実QEMU E2Eのcli surface passが、QEMUを必要としない公開command (`version`、`help`、`image list`、`image export`、`image import`、`image remove`、`image prune`) を実storeへ1回ずつ実行する。`pull-oci`はregistry依存のため対象外である。
+- 実QEMU E2Eのcli surface passが、QEMUを必要としない公開command (`version`、`help`、`image list`、`image export`、`image import`、`image tag`、`image remove`、`image prune`) を実storeへ1回ずつ実行する。`pull-oci`はregistry依存のため対象外である。
 
 ## v1監視起動と保存結果（v1.2.0追加）
 

@@ -5,7 +5,7 @@ store形式の詳細は第4章、runのlifecycleは第8章を参照する。
 
 ## 構文と解決
 
-`minictr`が実装するcommandは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`record prune`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
+`minictr`が実装するcommandは`run`、`start`、`status`、`logs`、`record list`、`record remove`、`record prune`、`ps`、`stop`、`doctor`、`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image tag`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`、`help`、`--version`である。
 
 ```text
 usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE
@@ -24,6 +24,7 @@ usage: minictr image import [--store PATH] IMAGE FILE
 usage: minictr image export [--store PATH] IMAGE --output PATH
 usage: minictr image list [--store PATH]
 usage: minictr image inspect [--store PATH] IMAGE
+usage: minictr image tag [--store PATH] SOURCE TARGET
 usage: minictr image remove [--store PATH] IMAGE
 usage: minictr image prune [--store PATH] [--dry-run] [--force]
 usage: minictr image export-oci [--store PATH] IMAGE --output DIR
@@ -71,6 +72,7 @@ FILEは`--store`と同じくOS pathとして非UTF-8 byteを透過的に扱う�
 `stop`は`i-<pid>`の形のinstance idか`start`が返した記録IDを一つ取り、`--store`と`--timeout-ms`を一度ずつ指定できる。
 idの形が合わない引数は型付きerrorであり、state fileを引く前に拒否する。
 `image inspect`はIMAGEを一つ取り、`--store`を前後どこに置いてもよい。
+`image tag`はSOURCEとTARGETをこの順に取り、`--store`を前後どこに置いてもよい。どちらもUTF-8でなければならない。
 `image remove`もIMAGEを一つ取り、`--store`を前後どこに置いてもよい。
 `image prune`はpositionalを取らず、`--store`と値なしflagの`--dry-run`と`--force`だけを一度ずつ指定できる。
 `--dry-run`と`--force`の併用と、flagへの`=値`の付与は型付きerrorになる。
@@ -85,7 +87,7 @@ DIRもOS pathとして非UTF-8 byteを透過的に扱う。
 省略時の解決順は、明示option、環境変数`MINICTR_STORE`と`MINICTR_KERNEL`、既定pathである。
 既定のstoreは`$HOME/.minicontainer`、既定のkernelはその下の`minios-kernel`である。
 `HOME`がなく既定pathを作れない場合は型付きerrorになる。
-`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`のstore解決も同じ順序を使う。
+`image build`、`image build-multi`、`image import`、`image export`、`image list`、`image inspect`、`image tag`、`image remove`、`image prune`、`image export-oci`、`image import-oci`、`image pull-oci`のstore解決も同じ順序を使う。
 `ps`も同じ順序でstoreを解決する。
 `stop`も同じ順序でstoreを解決し、`--timeout-ms`は`run`と同じ検証を受ける。
 `doctor`も`run`と同じ順序でstoreとkernelを解決する。
@@ -247,6 +249,30 @@ sha256:<64桁の小文字16進数>
 store側も参照中blobの削除を拒否する。部分失敗はblobごとに報告し、一つでもあれば終了code 125で終わる。
 blob名でない配置物は候補に含めず、symlink名のblobは削除せず失敗として報告する。
 確認と削除の隙間は狭めるだけでなくせない。並行する攻撃者への対策ではない。
+
+## tagの追加と付け直し
+
+`image tag`は、SOURCEをtagか`sha256:`付きdigestとして解決し、得たimageへTARGETのtagを付ける。
+SOURCEの解決は`image export`と同じであり、storeのbundleを検証してから使う。
+成功すると次のようにTARGETとdigestの一行だけを標準出力へ出す。
+
+```text
+copy sha256:<64桁の小文字16進数>
+```
+
+SOURCEを解決できなければstoreを変えずに終了code 125で失敗する。
+存在しないtag、不正な形の`sha256:`指定、digestと合わない内容のblobがこれに当たる。
+TARGETは[第4章](04-bundle-manifest-digest.md)のtag名の文法（ASCII英数字と`.`、`_`、`-`だけの単一path成分）に従い、`sha256:`で始まる名前やpathを含む名前は付けられない。
+既存のTARGETは`image import`と同じくatomicに置き換え、blobはcopyしない。
+
+`image remove`で外したtagは、`image prune --force`がblobを消す前なら付け直せる。
+`image prune`が候補として出すdigestをSOURCEに渡すと、そのblobは再び参照され、pruneの候補から外れる。
+
+```sh
+minictr image remove hello
+minictr image prune
+minictr image tag sha256:<64桁の小文字16進数> hello
+```
 
 ## imageの配布
 

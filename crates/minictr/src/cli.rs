@@ -113,6 +113,8 @@ pub enum ImageCommand {
     List(ImageListArgs),
     /// 一つのtagのmanifestを確認する。
     Inspect(ImageInspectArgs),
+    /// tagかdigestで解決したimageへ別のtagを付ける。
+    Tag(ImageTagArgs),
     /// 一つのtagだけを削除する。
     Remove(ImageRemoveArgs),
     /// 未参照blobを検出して掃除する。
@@ -212,6 +214,17 @@ pub struct PsArgs {
 pub struct ImageInspectArgs {
     /// store内で解決するimage tag。
     pub image: String,
+    /// `--store`の指定値。`None`なら環境とHOMEから解決する。
+    pub store: Option<PathBuf>,
+}
+
+/// `image tag`の型付き引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageTagArgs {
+    /// store内で解決するimage tagまたは`sha256:`付きdigest。
+    pub source: String,
+    /// 新しく付けるimage tag。
+    pub target: String,
     /// `--store`の指定値。`None`なら環境とHOMEから解決する。
     pub store: Option<PathBuf>,
 }
@@ -443,6 +456,17 @@ pub struct ResolvedInspect {
     pub store: PathBuf,
 }
 
+/// `image tag`に必要な不変入力を解決した結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTag {
+    /// store内で解決するimage tagまたは`sha256:`付きdigest。
+    pub source: String,
+    /// 新しく付けるimage tag。
+    pub target: String,
+    /// bundle storeのroot。
+    pub store: PathBuf,
+}
+
 /// `image remove`に必要な不変入力を解決した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRemove {
@@ -537,6 +561,10 @@ pub enum CliError {
     MissingOutput,
     /// `image inspect`にimageが与えられなかった。
     MissingInspectImage,
+    /// `image tag`に付け先のimageが与えられなかった。
+    MissingTagSource,
+    /// `image tag`に新しいtagが与えられなかった。
+    MissingTagTarget,
     /// `image remove`にimageが与えられなかった。
     MissingRemoveImage,
     /// `image export-oci`にimageが与えられなかった。
@@ -627,6 +655,12 @@ impl fmt::Display for CliError {
             Self::MissingInspectImage => {
                 formatter.write_str("missing image for `minictr image inspect`")
             }
+            Self::MissingTagSource => {
+                formatter.write_str("missing source image for `minictr image tag`")
+            }
+            Self::MissingTagTarget => {
+                formatter.write_str("missing target tag for `minictr image tag`")
+            }
             Self::MissingRemoveImage => {
                 formatter.write_str("missing image for `minictr image remove`")
             }
@@ -701,7 +735,7 @@ impl std::error::Error for CliError {}
 
 /// 公開command syntax。
 pub fn help() -> &'static str {
-    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] ID\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+    "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] ID\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image tag [--store PATH] SOURCE TARGET\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
 }
 
 /// OS引数からcommandをparseする。
@@ -742,6 +776,7 @@ pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
                 "export" => return parse_image_export(arguments),
                 "list" => return parse_image_list(arguments),
                 "inspect" => return parse_image_inspect(arguments),
+                "tag" => return parse_image_tag(arguments),
                 "remove" => return parse_image_remove(arguments),
                 "prune" => return parse_image_prune(arguments),
                 "export-oci" => return parse_image_export_oci(arguments),
@@ -1508,6 +1543,61 @@ fn parse_doctor(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
     Ok(Command::Doctor(DoctorArgs { store, kernel }))
 }
 
+/// `image tag`の引数をparseする。SOURCEとTARGETを順に一つずつ取り、
+/// `--store`を前後どこに置いてもよい。どちらもtagとしてUTF-8に限る。
+fn parse_image_tag(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
+    let mut source: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut store: Option<PathBuf> = None;
+
+    let pending: Vec<OsString> = arguments.into_iter().collect();
+    let mut rest = pending.into_iter().peekable();
+    while let Some(argument) = rest.next() {
+        if is_option(&argument) {
+            let text = argument.into_string().map_err(CliError::NonUtf8Argument)?;
+            let (name, inline_value) = match text.split_once('=') {
+                Some((name, value)) => (name.to_owned(), Some(OsString::from(value))),
+                None => (text, None),
+            };
+            match name.as_str() {
+                "--store" => {
+                    if store.is_some() {
+                        return Err(CliError::DuplicateOption("--store"));
+                    }
+                    let value = match inline_value {
+                        Some(value) => value,
+                        None => rest.next().ok_or(CliError::MissingValue("--store"))?,
+                    };
+                    store = Some(PathBuf::from(value));
+                }
+                unknown => return Err(CliError::UnknownOption(unknown.to_owned())),
+            }
+            continue;
+        }
+
+        let text = argument.into_string().map_err(CliError::NonUtf8Argument)?;
+        if source.is_none() {
+            source = Some(text);
+        } else if target.is_none() {
+            target = Some(text);
+        } else {
+            return Err(CliError::UnexpectedArgument(text));
+        }
+    }
+
+    let Some(source) = source else {
+        return Err(CliError::MissingTagSource);
+    };
+    let Some(target) = target else {
+        return Err(CliError::MissingTagTarget);
+    };
+    Ok(Command::Image(ImageCommand::Tag(ImageTagArgs {
+        source,
+        target,
+        store,
+    })))
+}
+
 /// `image remove`の引数をparseする。`inspect`と同じくIMAGEを一つ取り、
 /// `--store`を前後どこに置いてもよい。
 fn parse_image_remove(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, CliError> {
@@ -2139,6 +2229,22 @@ pub fn resolve_inspect(
     };
     Ok(ResolvedInspect {
         image: args.image.clone(),
+        store,
+    })
+}
+
+/// parse済み`image tag`引数と環境からstore pathを解決する。
+pub fn resolve_tag(args: &ImageTagArgs, env: &dyn Environ) -> Result<ResolvedTag, CliError> {
+    let store = match &args.store {
+        Some(path) => path.clone(),
+        None => match env.store_override() {
+            Some(path) => PathBuf::from(path),
+            None => default_store_root(env)?,
+        },
+    };
+    Ok(ResolvedTag {
+        source: args.source.clone(),
+        target: args.target.clone(),
         store,
     })
 }
@@ -3032,7 +3138,7 @@ mod tests {
     fn help_names_the_public_run_syntax() {
         assert_eq!(
             help(),
-            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] ID\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
+            "usage: minictr run [--detach] [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr start [--store PATH] [--kernel PATH] [--timeout-ms N] [--memory MIB] [--cpus N] IMAGE\nusage: minictr status [--store PATH] [--wait] [--timeout-ms N] ID\nusage: minictr logs [--store PATH] [--follow] r-<pid>-<token>-<seq>\nusage: minictr record list [--store PATH]\nusage: minictr record remove [--store PATH] r-<pid>-<token>-<seq>\nusage: minictr record prune [--store PATH] [--dry-run] [--force]\nusage: minictr ps [--store PATH]\nusage: minictr stop [--store PATH] [--timeout-ms N] ID\nusage: minictr doctor [--store PATH] [--kernel PATH]\nusage: minictr image build [--store PATH] [--arg VALUE]... IMAGE ELF\nusage: minictr image build-multi TAG --image NAME ELF [--arg VALUE]... [--image NAME ELF [--arg VALUE]...]... [--store PATH]\nusage: minictr image import [--store PATH] IMAGE FILE\nusage: minictr image export [--store PATH] IMAGE --output PATH\nusage: minictr image list [--store PATH]\nusage: minictr image inspect [--store PATH] IMAGE\nusage: minictr image tag [--store PATH] SOURCE TARGET\nusage: minictr image remove [--store PATH] IMAGE\nusage: minictr image prune [--store PATH] [--dry-run] [--force]\nusage: minictr image export-oci [--store PATH] IMAGE --output DIR\nusage: minictr image import-oci [--store PATH] IMAGE DIR\nusage: minictr image pull-oci [--store PATH] IMAGE REFERENCE"
         );
     }
 
@@ -3055,6 +3161,50 @@ mod tests {
                 "docs name unknown command `{path}`"
             );
         }
+    }
+
+    // Catches a usage block in the README or chapter 9 drifting from
+    // `help()`: both copy the whole usage text for readers to compare with
+    // the binary, so a new flag or command must reach both copies.
+    #[test]
+    fn documented_usage_blocks_match_help() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for relative in ["README.md", "docs/guide/09-minictr-run.md"] {
+            let contents = std::fs::read_to_string(root.join(relative)).unwrap();
+            let blocks = usage_blocks(&contents);
+            assert_eq!(blocks.len(), 1, "{relative} should hold one usage block");
+            assert_eq!(
+                blocks[0],
+                help(),
+                "the usage block in {relative} differs from help()"
+            );
+        }
+    }
+
+    /// 先頭行が`usage: minictr `で始まる` ```text `blockの本文を集める。
+    fn usage_blocks(contents: &str) -> Vec<String> {
+        let mut blocks = Vec::new();
+        let mut current: Option<Vec<&str>> = None;
+        for line in contents.lines() {
+            match current.as_mut() {
+                None => {
+                    if line.trim_end() == "```text" {
+                        current = Some(Vec::new());
+                    }
+                }
+                Some(lines) if line.trim_end() == "```" => {
+                    if lines
+                        .first()
+                        .is_some_and(|first| first.starts_with("usage: minictr "))
+                    {
+                        blocks.push(lines.join("\n"));
+                    }
+                    current = None;
+                }
+                Some(lines) => lines.push(line),
+            }
+        }
+        blocks
     }
 
     /// `help()`のusage行から公開commandのpathを抽出する。`help`と
@@ -4347,6 +4497,147 @@ mod tests {
             home: None,
         };
         assert_eq!(resolve_remove(&args, &env), Err(CliError::MissingHome));
+    }
+
+    // Catches swapping SOURCE and TARGET, or rejecting a `--store` placed
+    // before, between, or after them.
+    #[test]
+    fn parses_image_tag_arguments() {
+        let expected = Command::Image(ImageCommand::Tag(ImageTagArgs {
+            source: "hello".into(),
+            target: "copy".into(),
+            store: Some(PathBuf::from("/data/store")),
+        }));
+        assert_eq!(
+            parse(["image", "tag", "--store", "/data/store", "hello", "copy"]),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            parse(["image", "tag", "hello", "--store=/data/store", "copy"]),
+            Ok(expected.clone())
+        );
+        assert_eq!(
+            parse(["image", "tag", "hello", "copy", "--store", "/data/store"]),
+            Ok(expected)
+        );
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        assert_eq!(
+            parse(["image", "tag", digest.as_str(), "restored"]),
+            Ok(Command::Image(ImageCommand::Tag(ImageTagArgs {
+                source: digest.clone(),
+                target: "restored".into(),
+                store: None,
+            })))
+        );
+    }
+
+    // Catches accepting a missing SOURCE or TARGET, a third positional, or
+    // options other than `--store`.
+    #[test]
+    fn rejects_invalid_image_tag_arguments() {
+        assert_eq!(parse(["image", "tag"]), Err(CliError::MissingTagSource));
+        assert_eq!(
+            parse(["image", "tag", "hello"]),
+            Err(CliError::MissingTagTarget)
+        );
+        assert_eq!(
+            parse(["image", "tag", "hello", "copy", "extra"]),
+            Err(CliError::UnexpectedArgument("extra".to_owned()))
+        );
+        assert_eq!(
+            parse([
+                "image", "tag", "--store", "/a", "--store", "/b", "hello", "copy"
+            ]),
+            Err(CliError::DuplicateOption("--store"))
+        );
+        assert_eq!(
+            parse(["image", "tag", "hello", "copy", "--store"]),
+            Err(CliError::MissingValue("--store"))
+        );
+        assert_eq!(
+            parse(["image", "tag", "hello", "copy", "--force"]),
+            Err(CliError::UnknownOption("--force".to_owned()))
+        );
+        assert_eq!(
+            CliError::MissingTagSource.to_string(),
+            "missing source image for `minictr image tag`"
+        );
+        assert_eq!(
+            CliError::MissingTagTarget.to_string(),
+            "missing target tag for `minictr image tag`"
+        );
+    }
+
+    // Catches decoding SOURCE or TARGET lossily: both stay UTF-8 like every
+    // other tag positional.
+    #[test]
+    fn rejects_non_utf8_tag_images() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = OsString::from_vec(vec![0x63, 0x6f, 0x70, 0x79, 0xff]);
+        assert_eq!(
+            parse_os([
+                OsString::from("image"),
+                OsString::from("tag"),
+                raw.clone(),
+                OsString::from("copy"),
+            ]),
+            Err(CliError::NonUtf8Argument(raw.clone()))
+        );
+        assert_eq!(
+            parse_os([
+                OsString::from("image"),
+                OsString::from("tag"),
+                OsString::from("hello"),
+                raw.clone(),
+            ]),
+            Err(CliError::NonUtf8Argument(raw))
+        );
+    }
+
+    // Catches resolving the tag store out of order: an explicit CLI path
+    // wins over the environment, which wins over HOME.
+    #[test]
+    fn resolves_tag_store_from_the_documented_environment() {
+        let args = ImageTagArgs {
+            source: "hello".into(),
+            target: "copy".into(),
+            store: None,
+        };
+        assert_eq!(
+            resolve_tag(&args, &home_env()).unwrap(),
+            ResolvedTag {
+                source: "hello".into(),
+                target: "copy".into(),
+                store: PathBuf::from("/home/test/.minicontainer"),
+            }
+        );
+
+        let env = FakeEnv {
+            store: Some(OsString::from("/env/store")),
+            kernel: None,
+            home: Some(OsString::from("/home/test")),
+        };
+        assert_eq!(
+            resolve_tag(&args, &env).unwrap().store,
+            PathBuf::from("/env/store")
+        );
+
+        let explicit = ImageTagArgs {
+            store: Some(PathBuf::from("/cli/store")),
+            ..args.clone()
+        };
+        assert_eq!(
+            resolve_tag(&explicit, &env).unwrap().store,
+            PathBuf::from("/cli/store")
+        );
+
+        let env = FakeEnv {
+            store: None,
+            kernel: None,
+            home: None,
+        };
+        assert_eq!(resolve_tag(&args, &env), Err(CliError::MissingHome));
     }
 
     // Catches drifting from the prune acceptance syntax: bare `image
