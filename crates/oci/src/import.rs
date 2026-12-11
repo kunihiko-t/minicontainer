@@ -325,19 +325,19 @@ fn read_layout_file(
         path: path.clone(),
         message: error.to_string(),
     })?;
-    if file
+    let file_len = file
         .metadata()
         .map_err(|error| OciError::Layout {
             path: path.clone(),
             message: error.to_string(),
         })?
-        .len()
-        > limit
-    {
+        .len();
+    if file_len > limit {
         return Err(OciError::TooLarge { path, limit });
     }
     let mut bounded = file.take(limit + 1);
-    let mut bytes = Vec::new();
+    let hint = usize::try_from(file_len).unwrap_or(0).min(limit as usize);
+    let mut bytes = Vec::with_capacity(hint.saturating_add(1));
     bounded
         .read_to_end(&mut bytes)
         .map_err(|error| OciError::Layout {

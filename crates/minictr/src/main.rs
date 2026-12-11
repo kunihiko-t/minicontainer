@@ -1567,11 +1567,13 @@ fn read_bounded_with_limit(
         return Err(BoundedReadError::TooLarge);
     }
     let file = open(path).map_err(BoundedReadError::Io)?;
-    if file.metadata().map_err(BoundedReadError::Io)?.len() > limit {
+    let file_len = file.metadata().map_err(BoundedReadError::Io)?.len();
+    if file_len > limit {
         return Err(BoundedReadError::TooLarge);
     }
     let mut bounded = file.take(limit + 1);
-    let mut bytes = Vec::new();
+    let hint = usize::try_from(file_len.min(limit)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(hint.saturating_add(1));
     bounded
         .read_to_end(&mut bytes)
         .map_err(BoundedReadError::Io)?;

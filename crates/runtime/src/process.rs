@@ -304,6 +304,12 @@ impl ProcessControl for SystemProcess {
                 return Ok(ProcessEvent::TimedOut);
             }
             let wait = deadline.duration_since(now).min(MAX_POLL_INTERVAL);
+            if self.open_readers == 0 {
+                // 全readerが閉じた後はchannelが常にDisconnectedを即返すため、
+                // 終了待ちのbusy-spinを避けて待機する。
+                thread::sleep(wait);
+                continue;
+            }
             match self.reader_events.recv_timeout(wait) {
                 Ok(message) => {
                     if let Some(event) = self.handle_reader_message(message)? {
@@ -393,16 +399,18 @@ fn start_reader(
     sender: Sender<ReaderMessage>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
         loop {
-            let mut bytes = vec![0; 4096];
-            match reader.read(&mut bytes) {
+            match reader.read(&mut buffer) {
                 Ok(0) => {
                     let _ = sender.send(ReaderMessage::Closed);
                     return;
                 }
                 Ok(length) => {
-                    bytes.truncate(length);
-                    if sender.send(ReaderMessage::Data(stream, bytes)).is_err() {
+                    if sender
+                        .send(ReaderMessage::Data(stream, buffer[..length].to_vec()))
+                        .is_err()
+                    {
                         return;
                     }
                 }

@@ -13,3 +13,8 @@ repository = "https://github.com/kunihiko-t/minicontainer"
 minios-abi = { git = "https://github.com/kunihiko-t/minios.git", tag = "minios-abi-v0.2.0" }
 sha2 = "=0.11.0"
 ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
