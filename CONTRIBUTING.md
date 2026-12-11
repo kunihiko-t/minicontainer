@@ -16,6 +16,8 @@ cargo xtask check
 `setup`はRust、RISC-V target、QEMU、Gitのversionを変更せずに診断する。
 `check`は依存関係を解決するすべてのCargo phaseを`--locked`で実行し、20段階の検査を最初の失敗で停止する。
 `check-host`は実QEMUの最終段階を除く19段階を実行する。
+どちらもroot以外のuserで実行する。
+単体試験の一部はstoreのdirectoryを読み取り専用にして削除の失敗を起こすが、rootは権限bitを無視するため、その試験はroot以外での実行を求めて失敗する。
 
 新しいMiniOS commitとの連動検証は`cargo xtask compat --minios-rev <40桁SHA>`で行う。
 リリース用kernelのpinを変更せず、[互換性検査](docs/guide/11-test-harness-gate.md#新しいminios-revisionとの互換性検査)の手順で既存E2Eを再利用する。

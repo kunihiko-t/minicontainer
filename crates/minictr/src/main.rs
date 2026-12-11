@@ -5287,9 +5287,7 @@ mod tests {
         let root = temp_remove_root("remove-readonly");
         remove_fixture(&root);
         let tags = root.join("tags");
-        let mut permissions = std::fs::metadata(&tags).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&tags, permissions).unwrap();
+        make_read_only(&tags);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
@@ -5309,6 +5307,26 @@ mod tests {
         assert!(!stderr.is_empty());
         assert!(Store::new(&root).unwrap().resolve("first").is_ok());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Makes `dir` read-only and proves that creating an entry in it now
+    /// fails. Root ignores permission bits, so tests that inject a store
+    /// failure this way must run as a non-root user; the probe reports that
+    /// instead of letting the operation succeed into a wrong exit code.
+    #[cfg(unix)]
+    fn make_read_only(dir: &Path) {
+        let mut permissions = std::fs::metadata(dir).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(dir, permissions).unwrap();
+        let probe = dir.join(".read-only-probe");
+        let writable = std::fs::write(&probe, b"").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        assert!(
+            !writable,
+            "{} still accepts new entries: root ignores permission bits, \
+             so run the host checks as a non-root user",
+            dir.display()
+        );
     }
 
     // Catches ignoring a broken stdout pipe or flush and exiting zero.
@@ -5704,9 +5722,7 @@ mod tests {
         let root = temp_prune_root("prune-readonly");
         let (_kept, orphans) = prune_fixture(&root);
         let images = root.join("images/sha256");
-        let mut permissions = std::fs::metadata(&images).unwrap().permissions();
-        permissions.set_readonly(true);
-        std::fs::set_permissions(&images, permissions).unwrap();
+        make_read_only(&images);
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
 
