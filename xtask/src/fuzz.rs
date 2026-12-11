@@ -6,6 +6,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::any::Any;
+use std::cell::Cell;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -352,10 +353,10 @@ fn load_corpus(
 
 /// 一つの入力をguard付きで実行する。
 ///
-/// peakはparser実行中の確保だけを測り、入力buffer自体は含めない。
-/// 計測はprocess全体を見るため、呼び出し側は計測中にほかのthreadが
-/// 大量確保しないことを保証する。CLIは単threadで動き、corpusのreplay
-/// testは直列化する。
+/// peakはparserを実行するworker threadの確保だけを測り、入力buffer自体は
+/// 含めない。計測中にほかのthreadが確保してもpeakへ混ざらない。計測器は
+/// 一つなので、同時に二つの入力を測ることはできない。CLIは入力を順に実行し、
+/// corpusのreplay testは直列化する。
 pub fn run_input(
     target: FuzzTarget,
     bytes: &[u8],
@@ -638,6 +639,19 @@ struct CountingAlloc;
 
 static TRACKER: PeakTracker = PeakTracker::new();
 
+thread_local! {
+    /// このthreadの確保を`TRACKER`へ数えるか。`run_guarded`のworker threadだけが
+    /// 立てる。計測中にほかのthread（並列に走るtestなど）が確保しても、peakへ
+    /// 混ざらない。const初期化の`Cell<bool>`は確保もdestructorも伴わないため、
+    /// allocatorの中から読んでも再帰しない。
+    static COUNTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 今のthreadの確保を数えるか。TLSを読めない時は数えない。
+fn counted() -> bool {
+    COUNTED.try_with(Cell::get).unwrap_or(false)
+}
+
 #[global_allocator]
 static ALLOCATOR: CountingAlloc = CountingAlloc;
 
@@ -646,7 +660,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: Systemへ委譲し、成功時のlayout sizeだけを数える。
         unsafe {
             let pointer = System.alloc(layout);
-            if !pointer.is_null() {
+            if !pointer.is_null() && counted() {
                 TRACKER.alloc(layout.size());
             }
             pointer
@@ -657,7 +671,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: Systemへ委譲し、確保と同じsizeを戻す。
         unsafe {
             System.dealloc(pointer, layout);
-            TRACKER.free(layout.size());
+            if counted() {
+                TRACKER.free(layout.size());
+            }
         }
     }
 
@@ -665,7 +681,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
         // SAFETY: Systemへ委譲し、成功時に差分だけを数える。
         unsafe {
             let grown = System.realloc(pointer, layout, new_size);
-            if !grown.is_null() {
+            if !grown.is_null() && counted() {
                 if new_size >= layout.size() {
                     TRACKER.alloc(new_size - layout.size());
                 } else {
@@ -698,6 +714,7 @@ fn run_guarded(task: impl FnOnce() + Send + 'static, timeout: Duration) -> Guard
     TRACKER.reset();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
+        COUNTED.with(|counted| counted.set(true));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
         let _ = sender.send(result);
     });
@@ -908,6 +925,33 @@ mod tests {
             GuardOutcome::Done { peak } => assert!(peak >= 1024 * 1024),
             other => panic!("must finish the allocation, got {other:?}"),
         }
+    }
+
+    /// 計測は`run_guarded`のworker threadの確保だけを数える。並列に走るtestが
+    /// 計測中に大きく確保しても、別のtestの入力が上限超過と判定されてはならない。
+    #[test]
+    fn guard_ignores_allocations_on_other_threads() {
+        let (started, wait_started) = mpsc::channel();
+        let (allocated, wait_allocated) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            wait_started.recv().expect("the task starts");
+            let large = vec![1u8; 64 << 20];
+            allocated.send(()).expect("the task waits");
+            large.len()
+        });
+        let outcome = run_guarded(
+            move || {
+                started.send(()).expect("the other thread waits");
+                wait_allocated.recv().expect("the other thread allocates");
+            },
+            Duration::from_secs(5),
+        );
+
+        assert_eq!(other.join().expect("the other thread finishes"), 64 << 20);
+        assert!(
+            matches!(outcome, GuardOutcome::Done { peak } if peak < 1 << 20),
+            "{outcome:?}"
+        );
     }
 
     #[test]

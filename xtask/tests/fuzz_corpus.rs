@@ -20,7 +20,7 @@ fn uart_corpus_replays_without_findings() {
 }
 
 fn replay(target: FuzzTarget) {
-    // peak計測はprocess全体を見るため、replay中は直列化する。
+    // peakの計測器は一つなので、replay中は直列化する。
     let _guard = SERIAL
         .get_or_init(|| Mutex::new(()))
         .lock()
