@@ -91,14 +91,17 @@ impl Store {
     }
 
     /// Resolves a tag and returns the validated bundle bytes it names.
+    /// A tag that does not exist is a typed error, as in `remove_tag`.
     pub fn resolve(&self, name: &str) -> Result<Vec<u8>, StoreError> {
         validate_tag_name(name)?;
         self.ensure_layout()?;
-        let encoded_digest = read_store_file_up_to(
-            &self.root,
-            &self.root.join("tags").join(name),
-            TAG_DIGEST_LEN,
-        )?
+        let tag_path = self.root.join("tags").join(name);
+        let encoded_digest = match read_store_file_up_to(&self.root, &tag_path, TAG_DIGEST_LEN) {
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::TagNotFound(name.to_owned()));
+            }
+            result => result?,
+        }
         .ok_or(StoreError::TagTooLarge)?;
         let digest = decode_digest(&encoded_digest).ok_or(StoreError::InvalidTagDigest)?;
         let bundle_max_len = usize::try_from(BUNDLE_MAX_LEN)
@@ -597,6 +600,34 @@ mod tests {
             store.remove_tag("once"),
             Err(StoreError::TagNotFound(_))
         ));
+    }
+
+    // Production break caught: resolving a missing tag reports a bare
+    // "No such file or directory" instead of naming the tag, so `run`,
+    // `image export`, and `image inspect` hide what the user mistyped.
+    #[test]
+    fn resolving_a_missing_tag_is_a_typed_error() {
+        let home = TempHome::new();
+        let store = Store::new(home.path()).unwrap();
+
+        let missing = store.resolve("absent");
+        assert!(
+            matches!(&missing, Err(StoreError::TagNotFound(name)) if name == "absent"),
+            "got {missing:?}"
+        );
+        assert_eq!(
+            missing.unwrap_err().to_string(),
+            "tag `absent` does not exist"
+        );
+
+        // A tag whose blob is gone is not a missing tag: the I/O error
+        // still names the failed filesystem operation.
+        store.tag("dangling", [0x11; 32]).unwrap();
+        let dangling = store.resolve("dangling");
+        assert!(
+            matches!(&dangling, Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::NotFound),
+            "got {dangling:?}"
+        );
     }
 
     // Production break caught: removing a tag follows a symlink or a
