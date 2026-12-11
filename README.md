@@ -304,7 +304,7 @@ CIはUbuntu 24.04で`setup`と`check`に加えて配布archiveのsmoke、OCI int
 
 E2Eは固定リビジョンのminiOSカーネルをビルドし、同梱ゲストを公開CLIへ一続きで通して、標準出力、標準エラー出力、終了コード、QEMUの回収、一時ディレクトリーの後始末を確認する。
 タイムアウト、不正フレーム、出力上限、SIGINT、SIGTERM、強制終了、detached、stdinの各経路に加えて、公開コマンドのsurface passと反復と中断のcleanup stress節を含む。
-parserのfuzzは`cargo xtask fuzz --target <bundle|uart>`で実行し、findingは決定性のreplayで再現する。
+parserのfuzzは`cargo xtask fuzz --target <bundle|uart|oci>`で実行し、findingは決定性のreplayで再現する。
 詳細は[第11章](docs/guide/11-test-harness-gate.md)と[セキュリティテスト](docs/reference/security-testing.md)を参照する。
 
 ## 文書

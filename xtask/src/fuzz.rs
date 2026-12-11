@@ -1,4 +1,4 @@
-//! MiniBundle parserとUART decoderの決定性fuzz harness。
+//! MiniBundle parser、UART decoder、OCI layoutのimport経路の決定性fuzz harness。
 //!
 //! 標準libraryのみで動作し、seedとcorpusが同じなら同じ入力列を生成する。
 //! 検出対象はpanic、hang、過大allocationの三つである。parserが返す通常の
@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use minicontainer_bundle::ImageSpec;
 use minios_abi::control::{FrameHeader, FrameKind};
 
+mod oci;
+
 /// Fuzz対象のparser。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuzzTarget {
@@ -24,6 +26,9 @@ pub enum FuzzTarget {
     Bundle,
     /// `minicontainer_protocol::Decoder`。
     Uart,
+    /// `minicontainer_oci::import_bundle_with`。OCI layoutのJSON、descriptor、
+    /// configとbundleの照合を、メモリ上のlayoutで実行する。
+    Oci,
 }
 
 impl FuzzTarget {
@@ -32,6 +37,7 @@ impl FuzzTarget {
         match name {
             "bundle" => Some(Self::Bundle),
             "uart" => Some(Self::Uart),
+            "oci" => Some(Self::Oci),
             _ => None,
         }
     }
@@ -41,6 +47,7 @@ impl FuzzTarget {
         match self {
             Self::Bundle => "bundle",
             Self::Uart => "uart",
+            Self::Oci => "oci",
         }
     }
 }
@@ -109,6 +116,8 @@ pub enum InputOutcome {
 pub const SMOKE_BUNDLE_ITERS: u64 = 500;
 /// gate内smokeのuart入力数。decoderはbundle parseより高速なため多めに取る。
 pub const SMOKE_UART_ITERS: u64 = 2_000;
+/// gate内smokeのoci入力数。一入力は1 KiB前後の文書を数個読むだけで速い。
+pub const SMOKE_OCI_ITERS: u64 = 2_000;
 /// gate内smokeの全体制限時間(秒)。対象ごとに適用する。
 pub const SMOKE_TIME_LIMIT: Duration = Duration::from_secs(60);
 
@@ -237,13 +246,14 @@ pub fn run(config: &FuzzConfig) -> Result<FuzzReport, FuzzError> {
     })
 }
 
-/// gateの一phaseとして両targetへ固定seedの変異smokeを実行する。
+/// gateの一phaseとして全targetへ固定seedの変異smokeを実行する。
 /// 入力数と時間を抑えて決定性を保つため、毎回同じseedとcorpusで実行する。
 pub fn smoke(workspace: &Path) -> Result<String, FuzzError> {
     let mut parts = Vec::new();
     for (target, iters) in [
         (FuzzTarget::Bundle, SMOKE_BUNDLE_ITERS),
         (FuzzTarget::Uart, SMOKE_UART_ITERS),
+        (FuzzTarget::Oci, SMOKE_OCI_ITERS),
     ] {
         let report = run(&FuzzConfig {
             target,
@@ -368,6 +378,7 @@ pub fn run_input(
         move || match target {
             FuzzTarget::Bundle => execute_bundle(&owned),
             FuzzTarget::Uart => execute_uart(&owned),
+            FuzzTarget::Oci => oci::execute(&owned),
         },
         timeout,
     );
@@ -437,6 +448,7 @@ pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
             concat.extend_from_slice(&encode_frame(FrameKind::Exit, &[0, 0, 0, 0]));
             concat
         }],
+        FuzzTarget::Oci => oci::builtin_seeds(),
     }
 }
 
@@ -744,13 +756,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_both_targets_by_cli_name() {
+    fn resolves_every_target_by_cli_name() {
         assert_eq!(FuzzTarget::parse("bundle"), Some(FuzzTarget::Bundle));
         assert_eq!(FuzzTarget::parse("uart"), Some(FuzzTarget::Uart));
+        assert_eq!(FuzzTarget::parse("oci"), Some(FuzzTarget::Oci));
         assert_eq!(FuzzTarget::parse("qemu"), None);
         assert_eq!(FuzzTarget::parse(""), None);
         assert_eq!(FuzzTarget::Bundle.name(), "bundle");
         assert_eq!(FuzzTarget::Uart.name(), "uart");
+        assert_eq!(FuzzTarget::Oci.name(), "oci");
     }
 
     #[test]
@@ -1027,6 +1041,42 @@ mod tests {
     }
 
     #[test]
+    fn valid_oci_layouts_pass() {
+        for seed in builtin_seeds(FuzzTarget::Oci) {
+            assert!(
+                matches!(
+                    run_input(
+                        FuzzTarget::Oci,
+                        &seed,
+                        Duration::from_secs(5),
+                        DEFAULT_ALLOC_CAP
+                    ),
+                    InputOutcome::Pass { .. }
+                ),
+                "valid oci seed must pass"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_oci_inputs_pass_without_a_finding() {
+        for input in [&[][..], b"{}\0{}\0{}\0{}\0".as_slice(), &[0xFF; 40][..]] {
+            assert!(
+                matches!(
+                    run_input(
+                        FuzzTarget::Oci,
+                        input,
+                        Duration::from_secs(5),
+                        DEFAULT_ALLOC_CAP
+                    ),
+                    InputOutcome::Pass { .. }
+                ),
+                "import errors are not findings"
+            );
+        }
+    }
+
+    #[test]
     fn tiny_alloc_cap_reports_over_alloc() {
         let seed = builtin_seeds(FuzzTarget::Uart)
             .into_iter()
@@ -1270,12 +1320,14 @@ mod tests {
     }
 
     #[test]
-    fn smoke_runs_both_targets_against_the_checked_in_corpus() {
+    fn smoke_runs_every_target_against_the_checked_in_corpus() {
         let summary = smoke(&crate::workspace_root()).expect("gate smoke must pass");
 
         assert_eq!(
             summary,
-            format!("bundle: {SMOKE_BUNDLE_ITERS} inputs, uart: {SMOKE_UART_ITERS} inputs")
+            format!(
+                "bundle: {SMOKE_BUNDLE_ITERS} inputs, uart: {SMOKE_UART_ITERS} inputs, oci: {SMOKE_OCI_ITERS} inputs"
+            )
         );
     }
 

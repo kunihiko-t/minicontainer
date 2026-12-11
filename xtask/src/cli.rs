@@ -173,7 +173,7 @@ impl fmt::Display for CliError {
 
 /// Returns the complete public command syntax.
 pub fn help() -> &'static str {
-    "usage: cargo xtask <setup|check-host|check>\nusage: cargo xtask compat --minios-rev SHA40 [--multi]\nusage: cargo xtask dist --target TARGET --minictr PATH --kernel PATH [--version VERSION] [--output DIR]\nusage: cargo xtask fuzz --target <bundle|uart> [--seed N] [--iters N] [--max-bytes N] [--input-timeout SECS] [--time-limit SECS] [--corpus DIR] [--output DIR] [--input FILE]"
+    "usage: cargo xtask <setup|check-host|check>\nusage: cargo xtask compat --minios-rev SHA40 [--multi]\nusage: cargo xtask dist --target TARGET --minictr PATH --kernel PATH [--version VERSION] [--output DIR]\nusage: cargo xtask fuzz --target <bundle|uart|oci> [--seed N] [--iters N] [--max-bytes N] [--input-timeout SECS] [--time-limit SECS] [--corpus DIR] [--output DIR] [--input FILE]"
 }
 
 /// Parses one supported command from UTF-8 arguments.
@@ -747,7 +747,7 @@ mod tests {
     fn help_and_diagnostics_name_the_public_contract() {
         assert_eq!(
             help(),
-            "usage: cargo xtask <setup|check-host|check>\nusage: cargo xtask compat --minios-rev SHA40 [--multi]\nusage: cargo xtask dist --target TARGET --minictr PATH --kernel PATH [--version VERSION] [--output DIR]\nusage: cargo xtask fuzz --target <bundle|uart> [--seed N] [--iters N] [--max-bytes N] [--input-timeout SECS] [--time-limit SECS] [--corpus DIR] [--output DIR] [--input FILE]"
+            "usage: cargo xtask <setup|check-host|check>\nusage: cargo xtask compat --minios-rev SHA40 [--multi]\nusage: cargo xtask dist --target TARGET --minictr PATH --kernel PATH [--version VERSION] [--output DIR]\nusage: cargo xtask fuzz --target <bundle|uart|oci> [--seed N] [--iters N] [--max-bytes N] [--input-timeout SECS] [--time-limit SECS] [--corpus DIR] [--output DIR] [--input FILE]"
         );
         assert_eq!(
             CliError::MissingCommand.to_string(),
