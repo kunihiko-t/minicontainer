@@ -30,7 +30,7 @@ command名と引数構文は`minictr help`のusage行が正であり、tracked M
 | `image remove` | imageをstoreから消す | 実QEMU E2Eのcli surface pass、unit test |
 | `image prune` | 参照されないimageを消す。`--dry-run`と`--force`を持つ | 実QEMU E2Eのcli surface pass、unit test |
 | `image export-oci` | storeのbundleをOCI layoutへbyte一致で出す | CI OCI interop step (oras/skopeo往復、byte一致の`cmp`)、unit test |
-| `image import-oci` | OCI layoutのbundleを検証してbyte一致でstoreへ登録する | CI OCI interop step、unit test |
+| `image import-oci` | OCI layoutのbundleを検証してbyte一致でstoreへ登録する | CI OCI interop step、fuzz smokeとcorpus replay、unit test |
 | `image pull-oci` | 匿名のdigest pin pullでregistryからbundleを取る | unit test。registry依存のため実実行のsmoke対象外 |
 | `help` | 全commandのusage行を出す | 実QEMU E2Eのcli surface pass、unit test |
 | `--version` | `minictr <version>`を出す | release archive smoke (ubuntu)、unit test |

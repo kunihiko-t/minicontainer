@@ -473,6 +473,7 @@ version = "1.2.0"
 dependencies = [
  "libc",
  "minicontainer-bundle",
+ "minicontainer-oci",
  "minicontainer-protocol",
  "minicontainer-runtime",
  "minios-abi",

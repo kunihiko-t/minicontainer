@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 minicontainer-bundle = { path = "../crates/bundle" }
+minicontainer-oci = { path = "../crates/oci" }
 minicontainer-protocol = { path = "../crates/protocol" }
 minicontainer-runtime = { path = "../crates/runtime" }
 minios-abi.workspace = true

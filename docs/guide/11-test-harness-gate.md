@@ -26,7 +26,7 @@ QEMUは8.2.0以上を要求し、Gitはversionの読み取りを確認する。
 | 3 | 必須文書、禁止内容、ワークフロー、コミットのメールアドレスの検査 |
 | 4〜9 | bundle、protocol、runtime、oci、minictr、xtaskの順にClippyを実行 |
 | 10〜15 | 同じcrate順に単体テストを実行 |
-| 16 | 固定seedによるbounded fuzz smoke (bundle 500、uart 2000入力) |
+| 16 | 固定seedによるbounded fuzz smoke (bundle 500、uart 2000、oci 2000入力) |
 | 17 | 同梱ゲスト例 (guest-hello) のrelease build |
 | 18 | stdin echoのゲスト例 (guest-echo) のrelease build |
 | 19 | `cargo build --workspace --locked`によるビルド |

@@ -30,11 +30,12 @@ cargo xtask check
 
 ## セキュリティテスト
 
-MiniBundle parserとUART decoderの変更では、境界テストに加えてfuzz harnessを実行する。
+MiniBundle parser、UART decoder、OCI layoutのimport経路の変更では、境界テストに加えてfuzz harnessを実行する。
 
 ```sh
 cargo xtask fuzz --target bundle
 cargo xtask fuzz --target uart
+cargo xtask fuzz --target oci
 ```
 
 findingがあると終了code 1になり、再現commandが表示される。

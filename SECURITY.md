@@ -29,7 +29,7 @@ artifact digest to the source commit and the builder workflow.
 
 ## Security testing
 
-The MiniBundle parser and the UART control-frame decoder handle untrusted
-bytes. They are covered by a deterministic fuzz harness in addition to
-boundary tests. See the [security testing notes](docs/reference/security-testing.md)
+The MiniBundle parser, the UART control-frame decoder, and the OCI image
+layout import path handle untrusted bytes. They are covered by a deterministic
+fuzz harness in addition to boundary tests. See the [security testing notes](docs/reference/security-testing.md)
 for targets, detectors, limits, and the crash-to-regression procedure.
