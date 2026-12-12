@@ -24,6 +24,31 @@ pub(crate) fn encode_manifest(spec: &ImageSpec<'_>) -> Result<Vec<u8>, BundleErr
 }
 
 pub(crate) fn encode_multi(specs: &[ImageSpec<'_>]) -> Result<(Vec<u8>, usize), BundleError> {
+    let (encoded_len, elf_len) = preflight_multi_len(specs)?;
+    // manifestもpayloadも上限を確認してから、可変長領域を確保する。
+    crate::layout(encoded_len, elf_len)?;
+    let mut bytes = Vec::with_capacity(encoded_len);
+    bytes.extend_from_slice(b"version=2\n");
+    let mut offset = 0usize;
+    for spec in specs {
+        bytes.extend_from_slice(b"image=");
+        bytes.extend_from_slice(spec.name.as_bytes());
+        bytes.push(b'\n');
+        for argument in spec.args {
+            bytes.extend_from_slice(ARG_PREFIX);
+            bytes.extend_from_slice(argument.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(format!("elf={offset},{}\n", spec.elf.len()).as_bytes());
+        offset += spec.elf.len();
+    }
+    Manifest::parse(&bytes).map_err(BundleError::Manifest)?;
+    Ok((bytes, elf_len))
+}
+
+/// manifest v2を確保せずに、その正確なbyte数とELF領域の合計長を求める。
+/// 各imageの入力規則と、manifest全体の上限もここで確かめる。
+fn preflight_multi_len(specs: &[ImageSpec<'_>]) -> Result<(usize, usize), BundleError> {
     use minios_abi::manifest::IMAGE_MAX_COUNT;
     if specs.is_empty() {
         return Err(BundleError::Manifest(ManifestError::MissingImage));
@@ -60,35 +85,7 @@ pub(crate) fn encode_multi(specs: &[ImageSpec<'_>]) -> Result<(Vec<u8>, usize), 
             .checked_add(spec.elf.len())
             .ok_or(BundleError::LengthOverflow)?;
     }
-    // manifestもpayloadも上限を確認してから、可変長領域を確保する。
-    let prefix_len = crate::BOOT_HEADER_LEN
-        .checked_add(encoded_len)
-        .ok_or(BundleError::LengthOverflow)?;
-    let padding_len = (8 - prefix_len % 8) % 8;
-    let total_len = prefix_len
-        .checked_add(padding_len)
-        .and_then(|len| len.checked_add(elf_len))
-        .ok_or(BundleError::LengthOverflow)?;
-    if u64::try_from(total_len).map_err(|_| BundleError::LengthOverflow)? > crate::MAX_BUNDLE_LEN {
-        return Err(BundleError::TooLarge);
-    }
-    let mut bytes = Vec::with_capacity(encoded_len);
-    bytes.extend_from_slice(b"version=2\n");
-    let mut offset = 0usize;
-    for spec in specs {
-        bytes.extend_from_slice(b"image=");
-        bytes.extend_from_slice(spec.name.as_bytes());
-        bytes.push(b'\n');
-        for argument in spec.args {
-            bytes.extend_from_slice(ARG_PREFIX);
-            bytes.extend_from_slice(argument.as_bytes());
-            bytes.push(b'\n');
-        }
-        bytes.extend_from_slice(format!("elf={offset},{}\n", spec.elf.len()).as_bytes());
-        offset += spec.elf.len();
-    }
-    Manifest::parse(&bytes).map_err(BundleError::Manifest)?;
-    Ok((bytes, elf_len))
+    Ok((encoded_len, elf_len))
 }
 
 fn decimal_len(value: usize) -> usize {
@@ -234,6 +231,60 @@ mod tests {
             }),
             Err(BundleError::Manifest(ManifestError::ArgumentTooLong))
         );
+    }
+
+    // Production break caught: preflight rejects a 128-byte name that the pinned ABI accepts.
+    #[test]
+    fn preflight_accepts_a_name_at_the_field_limit() {
+        let at_limit = "n".repeat(128);
+        let spec = ImageSpec {
+            name: &at_limit,
+            args: &[],
+            elf: b"",
+        };
+        let expected = VERSION_LINE.len() + NAME_PREFIX.len() + 128 + 1;
+        assert_eq!(preflight_manifest_len(&spec), Ok(expected));
+        assert_eq!(encode_manifest(&spec).unwrap().len(), expected);
+    }
+
+    // Production break caught: the v2 preflight drifts from the encoder, so the
+    // 4 KiB manifest limit is checked against a length other than the one built.
+    #[test]
+    fn multi_preflight_matches_the_encoded_length() {
+        let nine = [0_u8; 9];
+        let ten = [0_u8; 10];
+        let thousand = vec![0_u8; 1_000];
+        // ELFの相対offsetと長さが1桁、2桁、4桁になるよう並べる。
+        let specs = [
+            ImageSpec {
+                name: "a",
+                args: &[],
+                elf: &nine,
+            },
+            ImageSpec {
+                name: "second-image",
+                args: &["x", "longer argument"],
+                elf: &ten,
+            },
+            ImageSpec {
+                name: "c",
+                args: &[""],
+                elf: &thousand,
+            },
+            ImageSpec {
+                name: "d.e_f",
+                args: &[],
+                elf: &[0],
+            },
+        ];
+        for count in 1..=specs.len() {
+            let (manifest, elf_len) = encode_multi(&specs[..count]).unwrap();
+            assert_eq!(
+                preflight_multi_len(&specs[..count]),
+                Ok((manifest.len(), elf_len)),
+                "{count} images"
+            );
+        }
     }
 
     // Production break caught: a source CR reaches manifest allocation before

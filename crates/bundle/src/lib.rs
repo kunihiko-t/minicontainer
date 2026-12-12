@@ -49,13 +49,19 @@ pub fn build(spec: ImageSpec<'_>) -> Result<Vec<u8>, BundleError> {
     assemble(&manifest, spec.elf.len(), std::iter::once(spec.elf))
 }
 
-fn assemble<'a>(
-    manifest: &[u8],
-    elf_len: usize,
-    elfs: impl Iterator<Item = &'a [u8]>,
-) -> Result<Vec<u8>, BundleError> {
+/// 正規形MiniBundleでのmanifest終端、ELF領域の開始位置、全体の長さ。
+struct Layout {
+    manifest_end: usize,
+    elf_offset: usize,
+    total_len: u64,
+}
+
+/// manifestとELF領域の長さから正規形の配置を求める。ELF領域はmanifestの後を
+/// 0で埋めて8 byte境界から始まる。全体が[`BUNDLE_MAX_LEN`]を超えれば`TooLarge`を返す。
+/// builderは可変長領域を確保する前の検査と実際の配置の両方にこれを使う。
+fn layout(manifest_len: usize, elf_len: usize) -> Result<Layout, BundleError> {
     let manifest_end = BOOT_HEADER_LEN
-        .checked_add(manifest.len())
+        .checked_add(manifest_len)
         .ok_or(BundleError::LengthOverflow)?;
     let padding_len = (8 - manifest_end % 8) % 8;
     let elf_offset = manifest_end
@@ -64,10 +70,28 @@ fn assemble<'a>(
     let total_len = elf_offset
         .checked_add(elf_len)
         .ok_or(BundleError::LengthOverflow)?;
-    let total_len_u64 = u64::try_from(total_len).map_err(|_| BundleError::LengthOverflow)?;
-    if total_len_u64 > BUNDLE_MAX_LEN {
+    let total_len = u64::try_from(total_len).map_err(|_| BundleError::LengthOverflow)?;
+    if total_len > BUNDLE_MAX_LEN {
         return Err(BundleError::TooLarge);
     }
+    Ok(Layout {
+        manifest_end,
+        elf_offset,
+        total_len,
+    })
+}
+
+fn assemble<'a>(
+    manifest: &[u8],
+    elf_len: usize,
+    elfs: impl Iterator<Item = &'a [u8]>,
+) -> Result<Vec<u8>, BundleError> {
+    let Layout {
+        manifest_end,
+        elf_offset,
+        total_len: total_len_u64,
+    } = layout(manifest.len(), elf_len)?;
+    let total_len = usize::try_from(total_len_u64).map_err(|_| BundleError::LengthOverflow)?;
 
     let mut header = BootHeader {
         total_len: total_len_u64,
