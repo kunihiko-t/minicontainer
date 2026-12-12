@@ -20,11 +20,19 @@ const POLL: Duration = Duration::from_millis(10);
 const FOLLOW_POLL: Duration = Duration::from_millis(100);
 
 pub fn monitor_dispatch() -> Option<i32> {
-    let mut args = std::env::args_os().skip(1);
+    dispatch(std::env::args_os().skip(1), monitor)
+}
+
+/// 先頭の引数が監視役の隠しsubcommandなら残りを`run`へ渡し、その終了codeを返す。
+/// 通常のcommand lineには`None`を返し、`run`を呼ばない。
+fn dispatch(
+    mut args: impl Iterator<Item = OsString>,
+    run: impl FnOnce(Vec<OsString>) -> io::Result<()>,
+) -> Option<i32> {
     if args.next().as_deref() != Some(OsStr::new(MONITOR)) {
         return None;
     }
-    Some(match monitor(args.collect()) {
+    Some(match run(args.collect()) {
         Ok(()) => 0,
         Err(_) => RUNTIME_EXIT,
     })
@@ -57,57 +65,89 @@ impl<W: Write> OutputSink for Handshake<W> {
     }
 }
 
+/// `start`が監視役のcommand lineで渡す値。
+#[derive(Debug, PartialEq)]
+struct MonitorArgs {
+    store: PathBuf,
+    kernel: PathBuf,
+    image: String,
+    timeout: Duration,
+    resources: QemuResources,
+}
+
+impl MonitorArgs {
+    /// 監視役が受け取った引数を読む。数、十進の数値、資源の範囲、0でない期限、
+    /// UTF-8のimage名を、記録を作る前にすべて確かめる。
+    fn parse(args: &[OsString]) -> io::Result<Self> {
+        let [store, kernel, image, timeout, memory, cpus] = args else {
+            return Err(invalid("監視引数が不正"));
+        };
+        let number = |arg: &OsString| -> io::Result<u64> {
+            arg.to_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| invalid("監視資源値が不正"))
+        };
+        let timeout = Duration::from_millis(number(timeout)?);
+        let resources = QemuResources {
+            memory_mib: u32::try_from(number(memory)?).map_err(|_| invalid("memory"))?,
+            cpus: u32::try_from(number(cpus)?).map_err(|_| invalid("cpus"))?,
+        };
+        if !(QemuResources::MIN_MEMORY_MIB..=QemuResources::MAX_MEMORY_MIB)
+            .contains(&resources.memory_mib)
+            || !(QemuResources::MIN_CPUS..=QemuResources::MAX_CPUS).contains(&resources.cpus)
+        {
+            return Err(invalid("監視資源値が範囲外"));
+        }
+        if timeout.is_zero() {
+            return Err(invalid("監視期限が不正"));
+        }
+        let image = image.to_str().ok_or_else(|| invalid("image"))?.to_owned();
+        Ok(Self {
+            store: store.into(),
+            kernel: kernel.into(),
+            image,
+            timeout,
+            resources,
+        })
+    }
+}
+
+/// 監視役へ渡す引数を、隠しsubcommandの後ろに置く順で並べる。順はstore、kernel、
+/// image、期限(ms)、memory(MiB)、vCPU数で、[`MonitorArgs::parse`]が同じ順で読む。
+fn monitor_args(run: &ResolvedRun) -> [OsString; 6] {
+    [
+        run.store.clone().into_os_string(),
+        run.kernel.clone().into_os_string(),
+        run.image.clone().into(),
+        run.timeout.as_millis().to_string().into(),
+        run.memory_mib.to_string().into(),
+        run.cpus.to_string().into(),
+    ]
+}
+
 fn monitor(args: Vec<OsString>) -> io::Result<()> {
-    if args.len() != 6 {
-        return Err(invalid("監視引数が不正"));
-    }
-    let number = |n: usize| -> io::Result<u64> {
-        args[n]
-            .to_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| invalid("監視資源値が不正"))
-    };
-    let timeout = Duration::from_millis(number(3)?);
-    let resources = QemuResources {
-        memory_mib: u32::try_from(number(4)?).map_err(|_| invalid("memory"))?,
-        cpus: u32::try_from(number(5)?).map_err(|_| invalid("cpus"))?,
-    };
-    if !(QemuResources::MIN_MEMORY_MIB..=QemuResources::MAX_MEMORY_MIB)
-        .contains(&resources.memory_mib)
-        || !(QemuResources::MIN_CPUS..=QemuResources::MAX_CPUS).contains(&resources.cpus)
-    {
-        return Err(invalid("監視資源値が範囲外"));
-    }
-    if timeout.is_zero() {
-        return Err(invalid("監視期限が不正"));
-    }
-    let mut bundle = Vec::new();
-    io::stdin()
-        .take(MAX_BUNDLE_LEN + 1)
-        .read_to_end(&mut bundle)?;
-    validate_bundle(&bundle)?;
+    let args = MonitorArgs::parse(&args)?;
+    let bundle = read_bundle(io::stdin())?;
     install_signal_handlers();
-    let store = PathBuf::from(&args[0]);
-    let records = RunRecords::open(&store)?;
+    let records = RunRecords::open(&args.store)?;
     let run = records.begin()?;
     let mut handshake = Handshake(io::stdout());
     handshake.record(run.id())?;
-    let instances = InstanceDir::open(&store).map_err(|e| invalid(&e.to_string()))?;
-    let image = args[2].to_str().ok_or_else(|| invalid("image"))?;
+    let instances = InstanceDir::open(&args.store).map_err(|e| invalid(&e.to_string()))?;
     // superviseはQEMUの実statusとcleanup後にのみ最終結果を保存する。
     let _outcome = run
         .supervise_with_sink(
             &Runtime::default(),
             RunRequest {
                 bundle: &bundle,
-                kernel: Path::new(&args[1]),
-                deadline: timeout,
-                resources,
+                kernel: &args.kernel,
+                deadline: args.timeout,
+                resources: args.resources,
                 input: None,
                 interrupts: Some(&CliInterrupts),
                 instances: Some(InstanceRegistration {
                     dir: &instances,
-                    image,
+                    image: &args.image,
                     program: OsStr::new(QEMU_PROGRAM),
                 }),
             },
@@ -115,6 +155,14 @@ fn monitor(args: Vec<OsString>) -> io::Result<()> {
         )
         .map_err(|e| invalid(&e.to_string()))?;
     Ok(())
+}
+/// 監視役の標準入力からbundleを読む。上限を1 byte超えた所で読むのをやめ、
+/// 上限を超える入力は`validate_bundle`が拒否する。
+fn read_bundle(input: impl Read) -> io::Result<Vec<u8>> {
+    let mut bundle = Vec::new();
+    input.take(MAX_BUNDLE_LEN + 1).read_to_end(&mut bundle)?;
+    validate_bundle(&bundle)?;
+    Ok(bundle)
 }
 /// 監視役を起動する前に、MiniBundleとして読めることだけを確かめる。
 fn validate_bundle(bundle: &[u8]) -> io::Result<()> {
@@ -200,12 +248,7 @@ pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write)
             .ok_or_else(|| invalid("起動期限が不正"))?;
         let mut child = ProcessCommand::new(std::env::current_exe()?)
             .arg(MONITOR)
-            .arg(&args.store)
-            .arg(&args.kernel)
-            .arg(&args.image)
-            .arg(args.timeout.as_millis().to_string())
-            .arg(args.memory_mib.to_string())
-            .arg(args.cpus.to_string())
+            .args(monitor_args(args))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -223,23 +266,7 @@ pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write)
                 .ok_or_else(|| invalid("監視出力pipeがない"))?;
             nonblocking(input.as_raw_fd())?;
             nonblocking(output.as_raw_fd())?;
-            let mut offset = 0;
-            while offset < bundle.len() {
-                check_start(deadline)?;
-                match input.write(&bundle[offset..]) {
-                    Ok(0) => return Err(invalid("監視入力pipeが閉じた")),
-                    Ok(n) => offset += n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        std::thread::sleep(POLL)
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            feed_bundle(&mut input, &bundle, deadline)?;
             drop(input);
             await_ready(&mut output, &mut control, child.id(), deadline, || {
                 Ok(child.try_wait()?.is_some())
@@ -274,6 +301,28 @@ pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write)
             RUNTIME_EXIT
         }
     }
+}
+/// 非blockingの監視入力pipeへbundleを書き切る。満杯か割り込みで書けなければ
+/// `POLL`だけ待って続きから書き直し、書くたびに期限と中断を確かめる。
+fn feed_bundle(input: &mut impl Write, bundle: &[u8], deadline: Instant) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < bundle.len() {
+        check_start(deadline)?;
+        match input.write(&bundle[offset..]) {
+            Ok(0) => return Err(invalid("監視入力pipeが閉じた")),
+            Ok(n) => offset += n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(POLL)
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 fn await_ready(
     output: &mut impl Read,
@@ -831,7 +880,9 @@ fn settle(records: &RunRecords, id: &str, budget: Duration, poll: Duration) -> i
 mod tests {
     use super::*;
     use minicontainer_runtime::RecordedRun;
-    use std::{cell::RefCell, collections::VecDeque, io::BufRead, rc::Rc};
+    use std::{
+        cell::RefCell, collections::VecDeque, io::BufRead, os::unix::ffi::OsStringExt, rc::Rc,
+    };
 
     /// `record list`のheader行。
     const LIST_HEADER: &str = "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n";
@@ -1539,6 +1590,204 @@ mod tests {
         check_start(Instant::now() + Duration::from_secs(60)).unwrap();
         let error = check_start(Instant::now()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// 書き込みごとの結果を台本の順に返すpipe。`Ok(n)`なら先頭のn byteだけを
+    /// 受け取る。台本にない書き込みはテストの失敗にする。
+    struct Writes {
+        script: VecDeque<io::Result<usize>>,
+        received: Vec<u8>,
+    }
+    impl Writes {
+        fn new(script: impl IntoIterator<Item = io::Result<usize>>) -> Self {
+            Self {
+                script: script.into_iter().collect(),
+                received: Vec::new(),
+            }
+        }
+    }
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let accepted = self.script.pop_front().expect("台本にない書き込み")?;
+            let accepted = accepted.min(bytes.len());
+            self.received.extend_from_slice(&bytes[..accepted]);
+            Ok(accepted)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Catches losing or repeating bytes after a partial write, giving up on
+    // a full or interrupted pipe, or writing again once the bundle is in.
+    #[test]
+    fn feed_bundle_resumes_partial_writes_and_retries_a_full_pipe() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut pipe = Writes::new([
+            Ok(3),
+            Err(io::ErrorKind::WouldBlock.into()),
+            Ok(2),
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(usize::MAX),
+        ]);
+        feed_bundle(&mut pipe, b"0123456789", deadline).unwrap();
+        assert_eq!(pipe.received, b"0123456789");
+        assert!(pipe.script.is_empty());
+        // 空のbundleでは一度も書かない。
+        feed_bundle(&mut Writes::new([]), b"", deadline).unwrap();
+    }
+
+    // Catches a closed or broken monitor pipe being retried until the
+    // deadline instead of failing the start at once.
+    #[test]
+    fn feed_bundle_fails_at_once_on_a_closed_or_broken_pipe() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut pipe = Writes::new([Ok(4), Ok(0)]);
+        let error = feed_bundle(&mut pipe, b"0123456789", deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(pipe.received, b"0123");
+        let mut pipe = Writes::new([Err(io::ErrorKind::BrokenPipe.into())]);
+        let error = feed_bundle(&mut pipe, b"0123456789", deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    // Catches `start` hanging on a monitor that never drains its input: a
+    // full pipe is retried only until the startup deadline.
+    #[test]
+    fn feed_bundle_gives_up_on_a_full_pipe_at_the_deadline() {
+        let begin = Instant::now();
+        let full = std::iter::repeat_with(|| Err(io::ErrorKind::WouldBlock.into()));
+        let mut pipe = Writes::new(full.take(1000));
+        let deadline = begin + Duration::from_millis(100);
+        let error = feed_bundle(&mut pipe, b"0123456789", deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(begin.elapsed() >= Duration::from_millis(100));
+        assert!(pipe.received.is_empty());
+    }
+
+    // Catches the hidden monitor command being taken for an ordinary command
+    // line, or its arguments and result being lost on the way to `monitor`.
+    #[test]
+    fn dispatch_runs_only_the_hidden_monitor_command() {
+        let line = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        let unused = |_: Vec<OsString>| -> io::Result<()> { panic!("監視役として扱った") };
+        assert_eq!(dispatch(line(&[]).into_iter(), unused), None);
+        assert_eq!(dispatch(line(&["run", "hello"]).into_iter(), unused), None);
+        // 隠しsubcommandは先頭の引数だけで見分ける。
+        assert_eq!(dispatch(line(&["run", MONITOR]).into_iter(), unused), None);
+        let ran = dispatch(line(&[MONITOR, "a", "b"]).into_iter(), |args| {
+            assert_eq!(args, line(&["a", "b"]));
+            Ok(())
+        });
+        assert_eq!(ran, Some(0));
+        let failed = dispatch(line(&[MONITOR]).into_iter(), |_| Err(invalid("x")));
+        assert_eq!(failed, Some(RUNTIME_EXIT));
+        // 実際の監視役も、引数が不正なら標準入力を読む前に失敗する。
+        let rejected = dispatch(line(&[MONITOR, "only"]).into_iter(), monitor);
+        assert_eq!(rejected, Some(RUNTIME_EXIT));
+        // テスト自身のcommand lineは監視役の起動ではない。
+        assert_eq!(monitor_dispatch(), None);
+    }
+
+    // Catches `start` and the monitor disagreeing on the order or encoding of
+    // the monitor's arguments, including store paths that are not UTF-8.
+    #[test]
+    fn monitor_args_round_trip_through_the_command_line() {
+        let store = PathBuf::from(OsString::from_vec(b"/data/\xffstore".to_vec()));
+        let run = cli::ResolvedRun {
+            image: "hello".into(),
+            store: store.clone(),
+            kernel: "/boot/kernel.elf".into(),
+            timeout: Duration::from_millis(2500),
+            memory_mib: 384,
+            cpus: 3,
+            detach: false,
+        };
+        let args = monitor_args(&run);
+        let mut expected = vec![store.clone().into_os_string()];
+        expected.extend(["/boot/kernel.elf", "hello", "2500", "384", "3"].map(OsString::from));
+        assert_eq!(args.to_vec(), expected);
+        assert_eq!(
+            MonitorArgs::parse(&args).unwrap(),
+            MonitorArgs {
+                store,
+                kernel: "/boot/kernel.elf".into(),
+                image: "hello".into(),
+                timeout: Duration::from_millis(2500),
+                resources: QemuResources {
+                    memory_mib: 384,
+                    cpus: 3,
+                },
+            }
+        );
+    }
+
+    // Catches the monitor starting QEMU with arguments `start` never sends: a
+    // wrong count, values that are not decimal numbers, resources outside the
+    // CLI's ranges, a zero timeout or an image name that is not UTF-8.
+    #[test]
+    fn monitor_args_refuse_what_start_never_sends() {
+        let with = |index: usize, value: &[u8]| {
+            let mut args = ["/s", "/k", "hello", "1000", "128", "1"].map(OsString::from);
+            args[index] = OsString::from_vec(value.to_vec());
+            MonitorArgs::parse(&args)
+        };
+        // 範囲の両端は受け付ける。
+        for (index, value) in [(3, "1"), (4, "128"), (4, "8192"), (5, "1"), (5, "8")] {
+            with(index, value.as_bytes()).unwrap();
+        }
+        for (index, value) in [
+            (3, b"0".as_slice()),
+            (3, b"-1"),
+            (3, b"1e3"),
+            (3, b" 1"),
+            (3, b""),
+            (3, b"18446744073709551616"),
+            (4, b"127"),
+            (4, b"8193"),
+            // u32に収まらない値は範囲検査の前に拒否する。
+            (4, b"4294967424"),
+            (4, b"\xff"),
+            (5, b"0"),
+            (5, b"9"),
+            (5, b"4294967297"),
+            (2, b"\xff"),
+        ] {
+            let error = with(index, value).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{index}: {value:?}"
+            );
+        }
+        let seven = ["/s", "/k", "hello", "1000", "128", "1", "x"].map(OsString::from);
+        for args in [&seven[..], &seven[..5]] {
+            let error = MonitorArgs::parse(args).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    // Catches the monitor cutting a bundle at the size limit, or accepting
+    // input longer than the limit by reading only the first part of it.
+    #[test]
+    fn read_bundle_takes_the_largest_bundle_and_nothing_longer() {
+        let elf = vec![0; MAX_BUNDLE_LEN as usize - 128];
+        let bundle = minicontainer_bundle::build_multi(&[ImageSpec {
+            name: "a",
+            args: &[],
+            elf: &elf,
+        }])
+        .unwrap();
+        assert_eq!(bundle.len() as u64, MAX_BUNDLE_LEN);
+        assert_eq!(read_bundle(bundle.as_slice()).unwrap(), bundle);
+        // 先頭が正しいbundleでも、上限を超える入力は拒否する。
+        let longer = bundle.as_slice().chain(b"!".as_slice());
+        let error = read_bundle(longer).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // 読めなかった入力は空のbundleとして扱わず、その失敗を返す。
+        let broken = Reads(VecDeque::from([Err(io::ErrorKind::BrokenPipe.into())]));
+        let error = read_bundle(broken).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     // Catches the startup pipes staying blocking, or file status flags other
