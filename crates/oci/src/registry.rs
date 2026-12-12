@@ -309,48 +309,109 @@ fn require_secure_url(url: &str) -> Result<(), OciError> {
     }
 }
 
-/// Resolves one Location value against the request URL.
+/// Resolves one Location value against the request URL with the reference
+/// resolution of RFC 3986 section 5.2. The fragment is dropped because it
+/// is never sent to a server, and [`require_secure_url`] still gates the
+/// resolved URL.
 fn resolve_redirect(base: &str, location: &str) -> Result<String, OciError> {
-    if location.contains("://") {
-        if location.starts_with("https://") || location.starts_with("http://") {
-            return Ok(location.to_owned());
+    let location = location.split('#').next().unwrap_or("");
+    if location.is_empty() {
+        return Err(registry_failure("redirect Location is empty"));
+    }
+    if let Some((scheme, rest)) = split_scheme(location) {
+        let scheme = scheme.to_ascii_lowercase();
+        if scheme != "http" && scheme != "https" {
+            return Err(registry_failure("redirect scheme must be http or https"));
         }
-        return Err(registry_failure("redirect scheme must be http or https"));
+        let Some(rest) = rest.strip_prefix("//") else {
+            return Err(registry_failure("redirect target must name a host"));
+        };
+        return Ok(join_authority(&scheme, rest));
     }
     let Some((scheme, rest)) = base.split_once("://") else {
         return Err(registry_failure("request URL is malformed"));
     };
-    let authority = rest.split('/').next().unwrap_or("");
+    let (authority, base_tail) = split_authority(rest);
     if authority.is_empty() || authority.contains('@') {
         return Err(registry_failure("request URL is malformed"));
     }
-    if let Some(path) = location.strip_prefix('/') {
-        return Ok(format!("{scheme}://{authority}/{path}"));
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(join_authority(scheme, rest));
     }
-    if location.is_empty() {
-        return Err(registry_failure("redirect Location is empty"));
-    }
-    let base_path = rest.split_at(rest.find('/').unwrap_or(rest.len())).1;
-    let merged = match base_path.rsplit_once('/') {
-        Some((parent, _)) => format!("{parent}/{location}"),
-        None => format!("/{location}"),
+    let (base_path, _) = split_query(base_tail);
+    let (path, query) = split_query(location);
+    let path = if path.is_empty() {
+        // A query-only reference keeps the request path.
+        if base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            base_path.to_owned()
+        }
+    } else if path.starts_with('/') {
+        remove_dot_segments(path)
+    } else {
+        // A relative path replaces the last segment of the request path.
+        let parent = base_path
+            .rfind('/')
+            .map_or("/", |slash| &base_path[..=slash]);
+        remove_dot_segments(&format!("{parent}{path}"))
     };
-    Ok(format!("{scheme}://{authority}{}", normalize_path(&merged)))
+    Ok(format!("{scheme}://{authority}{path}{query}"))
 }
 
-/// Removes dot segments from a merged redirect path.
-fn normalize_path(path: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
+/// Builds `scheme://authority/path?query` from the text after `//`.
+fn join_authority(scheme: &str, rest: &str) -> String {
+    let (authority, tail) = split_authority(rest);
+    let (path, query) = split_query(tail);
+    let path = if path.is_empty() {
+        "/".to_owned()
+    } else {
+        remove_dot_segments(path)
+    };
+    format!("{scheme}://{authority}{path}{query}")
+}
+
+/// Splits `scheme:rest` when the reference starts with an RFC 3986 scheme:
+/// a letter, then letters, digits, `+`, `-` or `.`. A relative reference,
+/// even one whose query holds `://`, returns `None`.
+fn split_scheme(reference: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = reference.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    let valid = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    valid.then_some((scheme, rest))
+}
+
+/// Splits an authority from the path and query that follow it.
+fn split_authority(rest: &str) -> (&str, &str) {
+    rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()))
+}
+
+/// Splits a path from its query; the query keeps its leading `?`.
+fn split_query(text: &str) -> (&str, &str) {
+    text.split_at(text.find('?').unwrap_or(text.len()))
+}
+
+/// Removes `.` and `..` segments from an absolute path as RFC 3986 section
+/// 5.2.4 does, keeping empty segments and a trailing slash.
+fn remove_dot_segments(path: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut trailing_slash = false;
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        trailing_slash = matches!(segment, "." | "..");
         match segment {
-            "" | "." => {}
+            "." => {}
             ".." => {
-                segments.pop();
+                kept.pop();
             }
-            _ => segments.push(segment),
+            _ => kept.push(segment),
         }
     }
-    format!("/{}", segments.join("/"))
+    let mut resolved = format!("/{}", kept.join("/"));
+    if trailing_slash && !resolved.ends_with('/') {
+        resolved.push('/');
+    }
+    resolved
 }
 
 /// Validates a registry host with an optional port. Userinfo is rejected,
@@ -805,6 +866,46 @@ mod tests {
         assert_eq!(pulled, golden_bundle());
     }
 
+    // Production break caught: a network-path Location (`//host/path`)
+    // resolved as a path on the redirecting host, so a registry that hands a
+    // blob to another host by such a Location could not be pulled.
+    #[test]
+    fn follows_network_path_redirects_to_another_host() {
+        let (manifest, config, layer) = golden_blobs();
+        let blobs = FixtureRegistry::serve(HashMap::from([(
+            "/real-manifest".to_owned(),
+            Route::ok(manifest),
+        )]));
+        let routes = HashMap::from([
+            (
+                format!("/v2/test/hello/manifests/sha256:{MANIFEST_DIGEST}"),
+                Route {
+                    status: 302,
+                    headers: vec![(
+                        "Location".to_owned(),
+                        format!("//{}/real-manifest", blobs.host()),
+                    )],
+                    body: Vec::new(),
+                    delay_ms: 0,
+                    declared_len: None,
+                },
+            ),
+            (
+                format!("/v2/test/hello/blobs/sha256:{CONFIG_DIGEST}"),
+                Route::ok(config),
+            ),
+            (
+                format!("/v2/test/hello/blobs/sha256:{LAYER_DIGEST}"),
+                Route::ok(layer),
+            ),
+        ]);
+        let registry = FixtureRegistry::serve(routes);
+
+        let pulled =
+            pull_bundle_insecure(&pull_reference(registry.host()), &fast_options()).expect("pull");
+        assert_eq!(pulled, golden_bundle());
+    }
+
     #[test]
     fn rejects_redirect_loops_and_insecure_targets() {
         let routes = HashMap::from([(
@@ -1046,6 +1147,53 @@ mod tests {
         );
         assert!(resolve_redirect("https://h/a", "ftp://x").is_err());
         assert!(resolve_redirect("https://h/a", "").is_err());
+    }
+
+    // Production break caught: redirect resolution departing from RFC 3986:
+    // a network-path reference kept on the old host, a query-only reference
+    // dropping the last segment, the request's own query leaking into the
+    // merge, `://` inside a query read as a scheme, a fragment sent on, or a
+    // trailing slash lost.
+    #[test]
+    fn resolves_redirects_as_rfc_3986_does() {
+        for (base, location, expected) in [
+            (
+                "https://h/a/b",
+                "//cdn.example/x/../blob",
+                "https://cdn.example/blob",
+            ),
+            ("https://h/a/b", "?sig=1", "https://h/a/b?sig=1"),
+            ("https://h", "?sig=1", "https://h/?sig=1"),
+            ("https://h", "c", "https://h/c"),
+            ("https://h/a/b?x=1/2", "c", "https://h/a/c"),
+            (
+                "https://h/a/b",
+                "/next?u=https://x/y",
+                "https://h/next?u=https://x/y",
+            ),
+            (
+                "https://h/a/b",
+                "next?u=https://x/y",
+                "https://h/a/next?u=https://x/y",
+            ),
+            ("https://h/a/b", "c/?k=../v", "https://h/a/c/?k=../v"),
+            ("https://h/a/b", "c#part", "https://h/a/c"),
+            ("https://h/a/b", "..", "https://h/"),
+            ("https://h/a/b", "HTTPS://X/a/./y/", "https://X/a/y/"),
+            ("https://h/a/b", "https://x", "https://x/"),
+        ] {
+            assert_eq!(
+                resolve_redirect(base, location).as_deref(),
+                Ok(expected),
+                "{base} + {location}"
+            );
+        }
+        for location in ["mailto:a@b", "https:x", "git+ssh://x/y", "#part"] {
+            assert!(
+                resolve_redirect("https://h/a/b", location).is_err(),
+                "{location}"
+            );
+        }
     }
 
     // Production break caught: a malformed request URL anchoring a relative
