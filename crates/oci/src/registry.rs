@@ -354,48 +354,38 @@ fn normalize_path(path: &str) -> String {
 }
 
 /// Validates a registry host with an optional port. Userinfo is rejected,
-/// and IPv6 literals must use brackets.
+/// IPv6 literals must use brackets, and a port must be 1-65535.
 fn valid_host(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
+    if host.len() > 253 {
         return false;
     }
-    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
-        let Some(close) = rest.find(']') else {
+    let (name_ok, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((literal, tail)) = rest.split_once(']') else {
             return false;
         };
-        let (ipv6, tail) = rest.split_at(close);
-        let tail = &tail[1..];
-        if tail.is_empty() {
-            (ipv6, None)
-        } else if let Some(port) = tail.strip_prefix(':') {
-            (ipv6, Some(port))
-        } else {
-            return false;
-        }
+        let port = match tail.strip_prefix(':') {
+            Some(port) => Some(port),
+            None if tail.is_empty() => None,
+            None => return false,
+        };
+        (literal.parse::<std::net::Ipv6Addr>().is_ok(), port)
     } else {
-        match host.rsplit_once(':') {
-            Some((name, port)) if !port.is_empty() => (name, Some(port)),
-            _ => (host, None),
-        }
+        let (name, port) = match host.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        };
+        let name_ok = !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+        (name_ok, port)
     };
-    if name.is_empty() || name.bytes().any(|byte| byte == b'@' || byte == b'/') {
-        return false;
-    }
-    let ipv6 = host.starts_with('[');
-    if !name.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-') || (ipv6 && byte == b':')
-    }) {
-        return false;
-    }
-    match port {
-        None => !name.contains(':'),
-        Some(digits) => {
-            !digits.is_empty()
-                && digits.len() <= 5
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-                && digits.parse::<u32>().is_ok_and(|port| port > 0)
-        }
-    }
+    // `u16::from_str` accepts a leading `+`, so require plain digits first.
+    name_ok
+        && port.is_none_or(|digits| {
+            digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|port| port > 0)
+        })
 }
 
 /// Validates an OCI repository path: lowercase segments without empties.
@@ -676,6 +666,56 @@ mod tests {
         }
     }
 
+    // Production break caught: host validation accepting a port past 65535
+    // or a signed port, refusing a host without a port (a bare IPv6 literal
+    // included), or taking any bracketed text for an IPv6 address.
+    #[test]
+    fn validates_registry_hosts_and_ports() {
+        let digest = "ab".repeat(32);
+        let registry_of = |host: &str| {
+            parse_reference(&format!("{host}/a@sha256:{digest}")).map(|parsed| parsed.registry)
+        };
+        for good in [
+            "registry.example.com",
+            "registry-1.example.com:65535",
+            "[::1]",
+            "[fe80::1]:1",
+        ] {
+            assert_eq!(registry_of(good), Ok(good.to_owned()), "{good}");
+        }
+        for bad in [
+            "host:65536",
+            "host:+80",
+            ":5000",
+            "a:b:5000",
+            "[abc]:5000",
+            "[::1]5000",
+            "[::1",
+        ] {
+            assert!(registry_of(bad).is_err(), "{bad}");
+        }
+        // 253 bytes is the longest accepted host.
+        let longest = format!("{}.com", "a".repeat(249));
+        assert_eq!(registry_of(&longest), Ok(longest.clone()));
+        assert!(registry_of(&format!("a{longest}")).is_err());
+    }
+
+    // Production break caught: repository validation refusing digits and
+    // separators inside a segment, or dropping the 255-byte bound.
+    #[test]
+    fn validates_repository_characters_and_length() {
+        let digest = "ab".repeat(32);
+        let repository_of = |repository: &str| {
+            parse_reference(&format!("host/{repository}@sha256:{digest}"))
+                .map(|parsed| parsed.repository)
+        };
+        assert_eq!(repository_of("a0/b.c_d-e9"), Ok("a0/b.c_d-e9".to_owned()));
+        // 255 bytes is the longest accepted repository.
+        let longest = format!("{}/{}", "a".repeat(127), "b".repeat(127));
+        assert_eq!(repository_of(&longest), Ok(longest.clone()));
+        assert!(repository_of(&format!("{longest}c")).is_err());
+    }
+
     #[test]
     fn pulls_the_golden_blobs_from_a_fixture_registry() {
         let (manifest, config, layer) = golden_blobs();
@@ -908,6 +948,84 @@ mod tests {
         );
     }
 
+    // Production break caught: pull_bundle downgrading to plain http or
+    // answering without the network: the public entry point must open its
+    // connection with a TLS handshake record.
+    #[test]
+    fn pull_bundle_opens_with_a_tls_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let host = listener.local_addr().expect("addr").to_string();
+        let first_byte = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok()?;
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+                        let mut byte = [0u8; 1];
+                        stream.read_exact(&mut byte).ok()?;
+                        return Some(byte[0]);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            None
+        });
+
+        assert!(pull_bundle(&pull_reference(&host), &fast_options()).is_err());
+        // 0x16 is the TLS handshake record type; a plain GET would start with `G`.
+        assert_eq!(first_byte.join().expect("listener thread"), Some(0x16));
+    }
+
+    // Production break caught: the sentinel byte dropped from the bounded
+    // read: a body of exactly the limit must arrive whole, and one byte
+    // more must be refused rather than truncated.
+    #[test]
+    fn bounded_reads_take_the_limit_and_refuse_one_byte_more() {
+        assert_eq!(
+            read_bounded(&b"abcd"[..], 4, "u", "config"),
+            Ok(b"abcd".to_vec())
+        );
+        assert_eq!(
+            read_bounded(&b"abcde"[..], 4, "u", "config"),
+            Err(OciError::TooLarge {
+                path: std::path::PathBuf::from("u"),
+                limit: 4,
+            })
+        );
+    }
+
+    // Production break caught: the descriptor size check made inclusive or
+    // left to the download: a size equal to the limit is fetched, and a
+    // larger one is refused before any request.
+    #[test]
+    fn descriptor_sizes_are_checked_against_the_limit_before_fetching() {
+        let blob = b"abcd".to_vec();
+        let digest = format!("sha256:{}", format_digest(digest_of(&blob)));
+        let registry = FixtureRegistry::serve(HashMap::from([(
+            format!("/v2/test/hello/blobs/{digest}"),
+            Route::ok(blob.clone()),
+        )]));
+        let reference = pull_reference(registry.host());
+        let agent = pull_agent(&fast_options());
+        let entry = |size: u64| {
+            parse_json(format!(r#"{{"size":{size},"digest":"{digest}"}}"#).as_bytes())
+                .expect("descriptor")
+        };
+
+        let fetched = fetch_descriptor(&agent, &reference, &entry(4), 4, "config", "http")
+            .expect("a blob of exactly the limit");
+        assert_eq!(fetched.bytes, blob);
+        assert_eq!(
+            fetch_descriptor(&agent, &reference, &entry(5), 4, "config", "http").err(),
+            Some(OciError::TooLarge {
+                path: std::path::PathBuf::from("config descriptor"),
+                limit: 4,
+            })
+        );
+    }
+
     #[test]
     fn resolves_redirect_locations() {
         assert_eq!(
@@ -928,6 +1046,42 @@ mod tests {
         );
         assert!(resolve_redirect("https://h/a", "ftp://x").is_err());
         assert!(resolve_redirect("https://h/a", "").is_err());
+    }
+
+    // Production break caught: a malformed request URL anchoring a relative
+    // redirect: an empty authority or one carrying userinfo is refused.
+    #[test]
+    fn relative_redirects_need_a_well_formed_base() {
+        for base in ["https:///v2/a", "https://user@h/v2/a"] {
+            assert_eq!(
+                resolve_redirect(base, "b"),
+                Err(registry_failure("request URL is malformed")),
+                "{base}"
+            );
+        }
+    }
+
+    // Production break caught: a transport error falling through to the
+    // generic message, hiding whether the host was unknown or the transfer
+    // broke.
+    #[test]
+    fn transport_errors_keep_their_own_diagnostics() {
+        assert_eq!(
+            registry_io(&ureq::Error::HostNotFound),
+            registry_failure("registry host was not found")
+        );
+        assert_eq!(
+            registry_io(&ureq::Error::Io(std::io::Error::other("reset"))),
+            registry_failure("transfer failed: reset")
+        );
+        assert_eq!(
+            registry_io(&ureq::Error::Timeout(ureq::Timeout::Global)),
+            registry_failure("request timed out")
+        );
+        assert_eq!(
+            registry_io(&ureq::Error::ConnectionFailed),
+            registry_failure("request failed")
+        );
     }
 
     #[test]

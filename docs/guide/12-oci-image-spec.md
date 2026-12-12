@@ -50,6 +50,7 @@ toolが複写時に付けるannotationは無視し、tagはCLI引数から付け
 
 `image pull-oci`は匿名のdigest pin pullだけを行う。
 参照は`host[:port]/repository@sha256:<hex>`の形であり、tagの解決と認証は対象外である。
+hostはDNS名かIPv4 address、または角括弧で囲んだIPv6 address（`[::1]`）であり、portを付けるなら1〜65535の10進数とする。
 取得順序はmanifest、config、layerであり、各blobはsizeとdigestの検証を通してから使う。
 manifest自体のdigestはpinと照合し、不一致は取得の失敗にする。
 
