@@ -540,13 +540,14 @@ fn verify_archive(
 }
 
 /// Decodes the gzip framing this module writes: fixed header, stored deflate
-/// blocks only, then the CRC-32 and length trailer.
+/// blocks only, then the CRC-32 and length trailer. Each part is bounds-checked
+/// when the cursor reaches it, so a cut stream names the part it lost.
 fn gunzip_stored(bytes: &[u8]) -> Result<Vec<u8>, DistError> {
     let corrupt = |detail: &str| DistError::VerifyFailed {
         message: format!("gzip framing is corrupt: {detail}"),
     };
-    if bytes.len() < 18 {
-        return Err(corrupt("truncated"));
+    if bytes.len() < 10 {
+        return Err(corrupt("truncated header"));
     }
     if bytes[0..3] != [0x1f, 0x8b, 0x08] || bytes[3] != 0x00 {
         return Err(corrupt("header"));
@@ -570,7 +571,7 @@ fn gunzip_stored(bytes: &[u8]) -> Result<Vec<u8>, DistError> {
             return Err(corrupt("block length"));
         }
         cursor += 5;
-        if cursor + len + 8 > bytes.len() {
+        if cursor + len > bytes.len() {
             return Err(corrupt("truncated payload"));
         }
         raw.extend_from_slice(&bytes[cursor..cursor + len]);
@@ -579,7 +580,10 @@ fn gunzip_stored(bytes: &[u8]) -> Result<Vec<u8>, DistError> {
             break;
         }
     }
-    if cursor + 8 != bytes.len() {
+    if cursor + 8 > bytes.len() {
+        return Err(corrupt("truncated trailer"));
+    }
+    if cursor + 8 < bytes.len() {
         return Err(corrupt("trailing bytes"));
     }
     let expected_crc = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().expect("slice"));
@@ -940,10 +944,24 @@ mod tests {
             edit(&mut bytes);
             bytes
         };
+        // validは固定header 10 byte、block header 5 byte、payload 7 byte、
+        // trailer 8 byteの計30 byteで、どこで切れても欠けた部分の名前で止まる。
         let cases = [
-            (valid[..9].to_vec(), "truncated"),
-            // 18 byteは最小長の検査を通り、block headerも読めるため、payloadの途中で切れたと報告する。
-            (valid[..18].to_vec(), "truncated payload"),
+            (valid[..9].to_vec(), "truncated header"),
+            (valid[..10].to_vec(), "truncated block"),
+            (valid[..14].to_vec(), "truncated block"),
+            (valid[..15].to_vec(), "truncated payload"),
+            (valid[..21].to_vec(), "truncated payload"),
+            (valid[..22].to_vec(), "truncated trailer"),
+            (valid[..29].to_vec(), "truncated trailer"),
+            // 最終でないblockの直後で切れていれば、次のblock headerが欠けている。
+            (
+                damaged(|bytes| {
+                    bytes[10] = 0x00;
+                    bytes.truncate(22);
+                }),
+                "truncated block",
+            ),
             (damaged(|bytes| bytes[1] = 0), "header"),
             (damaged(|bytes| bytes[9] = 0xff), "header flags"),
             (
@@ -951,14 +969,23 @@ mod tests {
                 "only stored blocks are supported",
             ),
             (damaged(|bytes| bytes[13] ^= 0xff), "block length"),
-            // 最終blockが、実在するpayloadより8 byte長いと主張する。
+            // 最終blockが、実在するpayloadとtrailerを合わせたより1 byte長いと主張する。
+            (
+                damaged(|bytes| {
+                    let len = 7u16 + 8 + 1;
+                    bytes[11..13].copy_from_slice(&len.to_le_bytes());
+                    bytes[13..15].copy_from_slice(&(!len).to_le_bytes());
+                }),
+                "truncated payload",
+            ),
+            // 最終blockがtrailerまでpayloadとして飲み込むと、trailerが欠ける。
             (
                 damaged(|bytes| {
                     let len = 7u16 + 8;
                     bytes[11..13].copy_from_slice(&len.to_le_bytes());
                     bytes[13..15].copy_from_slice(&(!len).to_le_bytes());
                 }),
-                "truncated payload",
+                "truncated trailer",
             ),
             (damaged(|bytes| bytes.push(0)), "trailing bytes"),
             (
@@ -976,7 +1003,8 @@ mod tests {
                 Err(DistError::VerifyFailed {
                     message: format!("gzip framing is corrupt: {detail}"),
                 }),
-                "{detail}"
+                "{detail} ({} bytes)",
+                bytes.len()
             );
         }
     }
