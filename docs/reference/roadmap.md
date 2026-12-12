@@ -64,11 +64,12 @@ v1.2.0の後、mainには次の操作を加えた。これらはまだreleaseに
 
 ### 学習ガイド
 
-ガイド全12章の本文を用意している。
-第1章から第11章は現在の実装、第12章はOCI対応の形式資料である。
+ガイド全13章の本文を用意している。
+第1章から第11章と第13章は現在の実装、第12章はOCI対応の形式資料である。
 第10章はhost error、guest failure、protocol破損の三分類と終了code、timeoutの二層強制、診断logの扱いを説明する。
 第11章は`setup`と20段階の`check`と19段階の`check-host`、公開条件の検査、CIとの同一性を説明する。
 第1章から第4章は境界、環境、ELFとGuest ABI、MiniBundleを、第12章はMiniBundleとOCI Image Layoutの対応と拡張順の計画を扱う。
+第13章は`start`による監視起動、`status`と`logs`による再接続、記録IDの`stop`、保存記録の一覧と削除を扱う。
 
 ## 開発マイルストーン
 

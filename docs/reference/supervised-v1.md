@@ -1,6 +1,6 @@
 # 監視起動と結果への再接続
 
-`minictr start` はMiniBundle（manifest v1とv2）を監視役process経由で起動する。guestのREADYを確認してから、標準出力へ保存記録ID `r-<監視PID>-<開始token>-<連番>` を一行返す。起動commandの終了code 0はREADY確認を表し、guestの正常終了を表さない。入力はEOFとし、共有stdout/stderrはownerだけが読める保存logへ記録する。task別I/Oはまだ対応しない。
+`minictr start` はMiniBundle（manifest v1とv2）を監視役process経由で起動する。guestのREADYを確認してから、標準出力へ保存記録ID `r-<監視PID>-<開始token>-<連番>` を一行返す。起動commandの終了code 0はREADY確認を表し、guestの正常終了を表さない。`--timeout-ms`（省略時5秒）はREADYを待つ期限であり、監視役が実行全体に課す期限でもある。期限までに確定しない実行はQEMUを止めてfailedとして保存する。入力はEOFとし、共有stdout/stderrはownerだけが読める保存logへ記録する。task別I/Oはまだ対応しない。
 
 ```sh
 id=$(minictr start --store /path/to/store --kernel /path/to/minios-kernel --timeout-ms 10000 hello)
@@ -23,6 +23,7 @@ INSTANCE列は現boot・登録state・process開始token/commが起動時と一�
 
 manifest v2のbundleでは、foreground実行と同じくABI minor 2以上のREADYと、全初期PIDの`ProcExit`を要求する。
 minorが足りないguestはREADY前の失敗として扱い、`start`は記録IDをstdoutへ出さずに125で終わる。
+READY前の失敗でも監視役が記録を作った後なら記録は残り、`start`は標準エラー出力の`minictr: record=<記録ID>`行でその記録を示す。
 記録のCODEはforeground実行の終了codeと同じく、PID順で最初の非zero codeであり、全結果がzeroなら0になる。
 `status`はexitedのv2記録について、PID別の結果を`minictr: process pid=N code=C`の行でPID順にstderrへ出す。
 この診断文言はforeground実行と同じく安定した公開契約ではなく、stdoutの一行は変わらない。

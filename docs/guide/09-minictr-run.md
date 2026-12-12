@@ -1,7 +1,7 @@
 # `minictr run`を完成させる
 
 この章は、imageの登録と解決からQEMUの終了までを一つのCLI flowとして実行する方法を説明する。
-store形式の詳細は第4章、runのlifecycleは第8章を参照する。
+store形式の詳細は第4章、runのlifecycleは第8章、`start`による監視起動と保存記録の使い方は第13章を参照する。
 
 ## 構文と解決
 
