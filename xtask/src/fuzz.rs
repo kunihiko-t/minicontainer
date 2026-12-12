@@ -2,7 +2,8 @@
 //!
 //! 標準libraryのみで動作し、seedとcorpusが同じなら同じ入力列を生成する。
 //! 検出対象はpanic、hang、過大allocationの三つである。parserが返す通常の
-//! errorはfindingにしない。
+//! errorはfindingにしない。UARTでは、chunkの区切り方で結果が変わることも
+//! panicとして報告する。
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::any::Any;
@@ -15,7 +16,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use minicontainer_bundle::ImageSpec;
-use minios_abi::control::{FrameHeader, FrameKind};
+use minicontainer_protocol::{Decoder, Frame, ProtocolError};
+use minicontainer_runtime::{ProcessStatus, RunOutcome, Session, SessionError, SessionEvent};
+use minios_abi::boot::{BOOT_ABI_MAJOR, BOOT_ABI_MINOR};
+use minios_abi::control::{FrameHeader, FrameKind, ReadyPayload};
 
 mod oci;
 
@@ -397,23 +401,83 @@ fn execute_bundle(bytes: &[u8]) {
     let _ = minicontainer_bundle::parse(bytes);
 }
 
+/// UART bytesをdecoderとsessionへ通し、一度に渡した結果と、chunkへ分けて
+/// 渡した結果が一致することを確かめる。
+///
+/// QEMU stdoutのbytesがどこで区切られて届くかは決まっていない。最初のerror
+/// までに復元したframeとevent、そのerror、errorがなければ終端での判定は、
+/// 区切り方に依存してはならない。食い違いはpanicとしてfindingになる。
 fn execute_uart(bytes: &[u8]) {
-    // chunk境界のfuzz: 入力から決定性に分割点を導く。
-    let mut splits = FuzzRng::new(fnv1a(bytes));
-    let chunks = 1 + splits.below(4);
-    let mut decoder = minicontainer_protocol::Decoder::new();
+    // 入力から決定性に分割点とsessionの種類を導く。
+    let mut choices = FuzzRng::new(fnv1a(bytes));
+    let chunks = uart_chunks(bytes, &mut choices);
+    let processes = choices.below(minios_abi::manifest::IMAGE_MAX_COUNT + 1);
+
+    assert_eq!(
+        decode_uart(&[bytes]),
+        decode_uart(&chunks),
+        "decoder result depends on the UART chunk boundaries"
+    );
+    assert_eq!(
+        replay_session(&[bytes], processes),
+        replay_session(&chunks, processes),
+        "session result depends on the UART chunk boundaries"
+    );
+}
+
+/// `bytes`を1〜4個の連続したchunkへ分ける。空のchunkもありうる。
+fn uart_chunks<'a>(bytes: &'a [u8], choices: &mut FuzzRng) -> Vec<&'a [u8]> {
+    let count = 1 + choices.below(4);
+    let mut chunks = Vec::with_capacity(count);
     let mut start = 0;
-    for chunk in 0..chunks {
-        let remaining = chunks - chunk;
-        let end = if remaining == 1 {
+    for chunk in 0..count {
+        let end = if chunk + 1 == count {
             bytes.len()
         } else {
-            start + splits.below(bytes.len() - start + 1)
+            start + choices.below(bytes.len() - start + 1)
         };
-        let _ = decoder.push(&bytes[start..end]);
+        chunks.push(&bytes[start..end]);
         start = end;
     }
-    let _ = decoder.finish();
+    chunks
+}
+
+/// chunkを順にdecoderへ渡し、最初のerrorで止める。errorがなければ終端を確かめる。
+fn decode_uart(chunks: &[&[u8]]) -> (Vec<Frame>, Result<(), ProtocolError>) {
+    let mut decoder = Decoder::new();
+    let mut frames = Vec::new();
+    for chunk in chunks {
+        if let Err(error) = decoder.push_into(chunk, &mut frames) {
+            return (frames, Err(error));
+        }
+    }
+    let end = decoder.finish();
+    (frames, end)
+}
+
+/// chunkを順にsessionへ渡し、最初のerrorで止める。errorがなければQEMUの
+/// 正常終了としてsessionを確定する。`processes`が0ならmanifest v1のsession、
+/// 1以上ならその数の初期taskを持つmanifest v2のsessionである。
+fn replay_session(
+    chunks: &[&[u8]],
+    processes: usize,
+) -> (Vec<SessionEvent>, Result<RunOutcome, SessionError>) {
+    let mut session = if processes == 0 {
+        Session::new()
+    } else {
+        Session::multi(processes).expect("1-4 initial processes are valid")
+    };
+    let mut events = Vec::new();
+    for chunk in chunks {
+        if let Err(error) = session.push_uart_into(chunk, &mut events) {
+            return (events, Err(error));
+        }
+    }
+    let outcome = session.finish(ProcessStatus {
+        code: Some(0),
+        success: true,
+    });
+    (events, outcome)
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -442,12 +506,28 @@ pub fn builtin_seeds(target: FuzzTarget) -> Vec<Vec<u8>> {
             })
             .expect("static bundle seed must build"),
         ],
-        FuzzTarget::Uart => vec![encode_frame(FrameKind::Stdout, b"fuzz-stdout"), {
-            let mut concat = encode_frame(FrameKind::Ready, &[1, 0, 0, 0]);
-            concat.extend_from_slice(&encode_frame(FrameKind::Stdout, b" Out"));
-            concat.extend_from_slice(&encode_frame(FrameKind::Exit, &[0, 0, 0, 0]));
-            concat
-        }],
+        FuzzTarget::Uart => vec![
+            encode_frame(FrameKind::Stdout, b"fuzz-stdout"),
+            {
+                let mut concat = encode_frame(FrameKind::Ready, &[1, 0, 0, 0]);
+                concat.extend_from_slice(&encode_frame(FrameKind::Stdout, b" Out"));
+                concat.extend_from_slice(&encode_frame(FrameKind::Exit, &[0, 0, 0, 0]));
+                concat
+            },
+            {
+                // Ready後のkernel panicはGuestError frameで届く。直前の出力と
+                // 同じreadに入りうる形を、multi-taskのsessionも受理するminorで置く。
+                let ready = ReadyPayload {
+                    abi_major: BOOT_ABI_MAJOR,
+                    abi_minor: BOOT_ABI_MINOR,
+                };
+                let mut panic = encode_frame(FrameKind::Ready, &ready.encode());
+                panic.extend_from_slice(&encode_frame(FrameKind::Stdout, b"last words\n"));
+                panic
+                    .extend_from_slice(&encode_frame(FrameKind::GuestError, b"MiniOS panic: fuzz"));
+                panic
+            },
+        ],
         FuzzTarget::Oci => oci::builtin_seeds(),
     }
 }

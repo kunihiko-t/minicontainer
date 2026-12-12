@@ -9,14 +9,16 @@ harnessは標準libraryのみで動き、seedとcorpusが同じなら同じ入�
 対象は次の三つである。
 
 - `bundle`: `minicontainer_bundle::parse`。
-- `uart`: `minicontainer_protocol::Decoder`。入力から決定性に分割点を導き、
-  複数chunkに分けて投入する経路も含む。
+- `uart`: `minicontainer_protocol::Decoder`と`minicontainer_runtime::Session`。
+  入力から決定性に分割点を導き、一度に渡した結果と、複数chunkに分けて渡した結果を比べる。
+  最初のerrorまでのframeとevent、そのerror、errorがなければ終端での判定は、区切り方に依存してはならない。
 - `oci`: `minicontainer_oci::import_bundle_with`。OCI layoutのJSON parser、
   descriptorのsizeとdigestの読み取り、configとbundleの照合を、メモリ上のlayoutで実行する。
   registry pullの応答も、同じJSON parserとconfigの照合を通る。
 
 検出するのはpanic、hang、過大allocationの三つである。
 parserが返す通常のerrorはfindingにしない。
+`uart`で区切り方によって結果が食い違った場合は、harnessがpanicとして報告する。
 
 ### `oci`の入力形式
 
