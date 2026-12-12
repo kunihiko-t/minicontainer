@@ -133,7 +133,7 @@ READMEとguideに記した`minictr` commandは、次の2経路で実行可能性
 
 ## 監視起動と保存結果（v1.2.0追加）
 
-`minictr start` はmanifest v1とv2を受理し、READY後に記録IDを返す。起動0をguest成功とは扱わない。`minictr status [--wait]` はrunning/exited/failed/unknownを区別し、waitは回収後のguest codeを返す。監視役喪失と旧stateはunknown。owner専用logとstateを維持し、PID再利用では停止用リンクを表示しない。詳細と検証根拠は [監視起動の契約](supervised-v1.md)、unit test（`registered_state_is_private_and_observable_independent_of_umask`、`status_answers_at_once_and_waits_only_with_wait`、`status_codes_follow_the_documented_table`、`handshake_writes_the_lines_start_accepts`、`control_takes_record_instance_and_ready_once_in_order`、`cancel_monitor_terminates_the_whole_group_and_reaps_the_monitor`）と通常実QEMU E2Eにある。旧run/detach/ps/stop、bundle/wire ABI、kernel固定は維持する。task別I/O、監視役喪失時の自動回収は保証しない。
+`minictr start` はmanifest v1とv2を受理し、READY後に記録IDを返す。起動0をguest成功とは扱わない。`minictr status [--wait]` はrunning/exited/failed/unknownを区別し、waitは回収後のguest codeを返す。監視役喪失と旧stateはunknown。owner専用logとstateを維持し、PID再利用では停止用リンクを表示しない。詳細と検証根拠は [監視起動の契約](supervised-v1.md)、unit test（`registered_state_is_private_and_observable_independent_of_umask`、`status_answers_at_once_and_waits_only_with_wait`、`status_codes_follow_the_documented_table`、`handshake_writes_the_lines_start_accepts`、`control_takes_record_instance_and_ready_once_in_order`、`cancel_monitor_terminates_the_whole_group_and_reaps_the_monitor`、`monitor_args_round_trip_through_the_command_line`、`feed_bundle_gives_up_on_a_full_pipe_at_the_deadline`）と通常実QEMU E2Eにある。旧run/detach/ps/stop、bundle/wire ABI、kernel固定は維持する。task別I/O、監視役喪失時の自動回収は保証しない。
 
 ## 保存logの表示
 
