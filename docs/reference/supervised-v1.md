@@ -95,6 +95,6 @@ runningの記録とINSTANCE列に `i-<pid>` が出る記録は候補にせず、
 
 従来の `minictr run --detach` とps/stopの振る舞いは変更しない。従来の `i-<pid>` に対するstatusはunknownであり、staleを終了code0へ変換しない。
 
-監視役は通常のユーザーprocessで、サービス登録や追加権限を必要としない。起動前のsignalや期限切れは監視役へSIGTERMを送り、既存runtimeによる回収を待つ。SIGKILL・host再起動などで監視役が失われた場合、自動QEMU回収は保証しない。unknownになった記録は記録IDの `stop` で、またはunknownと記録されたINSTANCEか既存psを確認して `stop i-<pid>` で、残るQEMU・state・payloadを回収する。記録の破損・symlink・他owner・公開permissionは読取失敗として扱う。
+監視役は通常のユーザーprocessで、サービス登録や追加権限を必要としない。起動前のsignalや期限切れは監視役のprocess groupへSIGTERMを送り、既存runtimeによる回収と監視役の終了を最大3秒待つ。SIGKILL・host再起動などで監視役が失われた場合、自動QEMU回収は保証しない。unknownになった記録は記録IDの `stop` で、またはunknownと記録されたINSTANCEか既存psを確認して `stop i-<pid>` で、残るQEMU・state・payloadを回収する。記録の破損・symlink・他owner・公開permissionは読取失敗として扱う。
 
 内部の保存基盤は [run-recording.md](run-recording.md) を参照。`results/<id>/instance` は起動時の完全stateを保存するowner専用のQEMU関連sidecarで、既存snapshot形式は変更しない。共有logの合計上限は1 MiBで、`logs` も同じ上限で読む。保存記録は `record remove` か `record prune --force` で明示的に削除し、保持期間による自動削除はまだない。

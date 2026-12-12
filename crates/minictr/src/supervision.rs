@@ -30,22 +30,28 @@ pub fn monitor_dispatch() -> Option<i32> {
     })
 }
 
-struct Handshake;
-impl OutputSink for Handshake {
+/// 監視役が`start`へ返す制御出力。記録の`record`、QEMU登録時の`instance`、
+/// READYの`ready`を一行ずつ書き、`start`の`Control`が同じ順で読む。
+struct Handshake<W>(W);
+impl<W: Write> Handshake<W> {
+    fn record(&mut self, id: &str) -> io::Result<()> {
+        writeln!(self.0, "record {id}")?;
+        self.0.flush()
+    }
+}
+impl<W: Write> OutputSink for Handshake<W> {
     fn registered(
         &mut self,
         id: &str,
         _state: &minicontainer_runtime::InstanceState,
     ) -> io::Result<()> {
-        let mut output = io::stdout().lock();
-        writeln!(output, "instance {id}")?;
-        output.flush()
+        writeln!(self.0, "instance {id}")?;
+        self.0.flush()
     }
     fn push(&mut self, event: &SessionEvent) -> io::Result<()> {
         if matches!(event, SessionEvent::Ready) {
-            let mut output = io::stdout().lock();
-            writeln!(output, "ready")?;
-            output.flush()?;
+            writeln!(self.0, "ready")?;
+            self.0.flush()?;
         }
         Ok(())
     }
@@ -84,11 +90,8 @@ fn monitor(args: Vec<OsString>) -> io::Result<()> {
     let store = PathBuf::from(&args[0]);
     let records = RunRecords::open(&store)?;
     let run = records.begin()?;
-    {
-        let mut output = io::stdout().lock();
-        writeln!(output, "record {}", run.id())?;
-        output.flush()?;
-    }
+    let mut handshake = Handshake(io::stdout());
+    handshake.record(run.id())?;
     let instances = InstanceDir::open(&store).map_err(|e| invalid(&e.to_string()))?;
     let image = args[2].to_str().ok_or_else(|| invalid("image"))?;
     // superviseはQEMUの実statusとcleanup後にのみ最終結果を保存する。
@@ -108,7 +111,7 @@ fn monitor(args: Vec<OsString>) -> io::Result<()> {
                     program: OsStr::new(QEMU_PROGRAM),
                 }),
             },
-            &mut Handshake,
+            &mut handshake,
         )
         .map_err(|e| invalid(&e.to_string()))?;
     Ok(())
@@ -253,7 +256,7 @@ pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write)
             if let Some(id) = &control.record {
                 let _ = writeln!(stderr, "minictr: record={id}");
             }
-            if let Err(cleanup) = cancel_monitor(&mut child) {
+            if let Err(cleanup) = cancel_monitor(&mut child, CANCEL_BUDGET) {
                 let _ = writeln!(
                     stderr,
                     "minictr: 監視役の回収未確認: {cleanup}; record={}",
@@ -323,7 +326,12 @@ fn check_start(deadline: Instant) -> io::Result<()> {
     }
     Ok(())
 }
-fn cancel_monitor(child: &mut Child) -> io::Result<()> {
+/// 起動に失敗した監視役のprocess groupがSIGTERMで終わるのを待つ上限。
+const CANCEL_BUDGET: Duration = Duration::from_secs(3);
+
+/// READY前に失敗した監視役のprocess group全体へSIGTERMを送り、`budget`まで
+/// 監視役の終了を待って回収する。既に終わっていれば何も送らない。
+fn cancel_monitor(child: &mut Child, budget: Duration) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
@@ -331,7 +339,7 @@ fn cancel_monitor(child: &mut Child) -> io::Result<()> {
     if unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + budget;
     loop {
         if child.try_wait()?.is_some() {
             return Ok(());
@@ -371,18 +379,7 @@ pub fn status(
                 .active_instance(&args.id)?
                 .unwrap_or_else(|| "-".into());
             let (state, code) = columns(&observation);
-            let exit = match observation {
-                RecordedObservation::Running => 0,
-                RecordedObservation::Finished(RecordedExit::Guest { code, .. }) if wait => {
-                    i32::try_from(code)
-                        .ok()
-                        .filter(|c| *c <= 255)
-                        .unwrap_or(RUNTIME_EXIT)
-                }
-                RecordedObservation::Finished(RecordedExit::Guest { .. }) => 0,
-                RecordedObservation::Unknown
-                | RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => RUNTIME_EXIT,
-            };
+            let exit = status_code(&observation, wait);
             if !wait || state != "running" {
                 if let RecordedObservation::Finished(RecordedExit::Guest {
                     process_exits, ..
@@ -409,6 +406,24 @@ pub fn status(
             let _ = writeln!(stderr, "minictr: {e}");
             RUNTIME_EXIT
         }
+    }
+}
+
+/// `status`の終了code。通常queryはrunningとexitedを0にし、`--wait`はexitedの
+/// guest codeを返す。0〜255で表せないguest code、failed、unknownは125である。
+/// 表せないguest codeでもCODE列（`columns`）は保存した値のまま出す。
+fn status_code(observation: &RecordedObservation, wait: bool) -> i32 {
+    match observation {
+        RecordedObservation::Running => 0,
+        RecordedObservation::Finished(RecordedExit::Guest { code, .. }) if wait => {
+            i32::try_from(*code)
+                .ok()
+                .filter(|c| *c <= 255)
+                .unwrap_or(RUNTIME_EXIT)
+        }
+        RecordedObservation::Finished(RecordedExit::Guest { .. }) => 0,
+        RecordedObservation::Unknown
+        | RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => RUNTIME_EXIT,
     }
 }
 
@@ -816,7 +831,7 @@ fn settle(records: &RunRecords, id: &str, budget: Duration, poll: Duration) -> i
 mod tests {
     use super::*;
     use minicontainer_runtime::RecordedRun;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, collections::VecDeque, io::BufRead, rc::Rc};
 
     /// `record list`のheader行。
     const LIST_HEADER: &str = "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n";
@@ -871,6 +886,25 @@ mod tests {
                     force,
                     store: self.0.clone(),
                 },
+                &mut out,
+                &mut err,
+            );
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        }
+        /// 記録IDへ`status`を実行し、終了code、標準出力、標準エラー出力を返す。
+        fn status(&self, id: &str, wait: bool, timeout: Duration) -> (i32, String, String) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = status(
+                &ResolvedStop {
+                    id: id.into(),
+                    store: self.0.clone(),
+                    timeout,
+                },
+                wait,
                 &mut out,
                 &mut err,
             );
@@ -1435,5 +1469,294 @@ mod tests {
                 .push(&vec![b'x'; CONTROL_LIMIT + 1], 12)
                 .is_err()
         );
+    }
+
+    // Catches accepting monitor lines out of order or twice: the record comes
+    // first, then the instance, then READY, each exactly once.
+    #[test]
+    fn control_takes_record_instance_and_ready_once_in_order() {
+        for bytes in [
+            b"instance i-99\n".as_slice(),
+            b"record r-12-3-4\nready\n",
+            b"record r-12-3-4\ninstance i-99\ninstance i-99\n",
+            b"record r-12-3-4\ninstance i-99\nready\nready\n",
+            // PID 0のinstanceは無い。
+            b"record r-12-3-4\ninstance i-0\n",
+        ] {
+            assert!(
+                Control::default().push(bytes, 12).is_err(),
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    // Catches an off-by-one at the control output cap, or a cap that counts
+    // each read instead of everything the monitor has written.
+    #[test]
+    fn control_caps_the_accumulated_output() {
+        let mut control = Control::default();
+        control.push(&vec![b'x'; CONTROL_LIMIT - 1], 12).unwrap();
+        control.push(b"x", 12).unwrap();
+        assert!(control.push(b"x", 12).is_err());
+    }
+
+    /// 決めた順に結果を返し、尽きるとWouldBlockを返す監視役のpipe。
+    struct Reads(VecDeque<io::Result<&'static [u8]>>);
+    impl Read for Reads {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.0.pop_front() {
+                Some(Ok(bytes)) => {
+                    buffer[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                }
+                Some(Err(error)) => Err(error),
+                None => Err(io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    // Catches losing control output after an interrupted read, or taking a
+    // broken monitor pipe for "nothing to read yet".
+    #[test]
+    fn drain_control_retries_interrupted_reads_and_reports_pipe_errors() {
+        let mut control = Control::default();
+        let mut pipe = Reads(VecDeque::from([
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(b"record r-12-3-4\n".as_slice()),
+        ]));
+        drain_control(&mut pipe, &mut control, 12).unwrap();
+        assert_eq!(control.record.as_deref(), Some("r-12-3-4"));
+
+        let mut pipe = Reads(VecDeque::from([Err(io::Error::other("broken pipe"))]));
+        let error = drain_control(&mut pipe, &mut Control::default(), 12).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+    }
+
+    // Catches a startup wait that ignores its deadline.
+    #[test]
+    fn check_start_fails_once_the_deadline_has_passed() {
+        check_start(Instant::now() + Duration::from_secs(60)).unwrap();
+        let error = check_start(Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    // Catches the startup pipes staying blocking, or file status flags other
+    // than O_NONBLOCK being changed or toggled back.
+    #[test]
+    fn nonblocking_adds_o_nonblock_to_both_pipe_ends() {
+        let (reader, writer) = io::pipe().unwrap();
+        // 読む側のflagsは0、書く側はO_WRONLYの1で、どちらも残す。
+        for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+            let before = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_eq!(before & libc::O_NONBLOCK, 0);
+            // 二度目でも外れない。
+            for _ in 0..2 {
+                nonblocking(fd).unwrap();
+                let after = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                assert_eq!(after, before | libc::O_NONBLOCK, "fd {fd}");
+            }
+        }
+        let error = nonblocking(-1).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    // Catches `start` handing its monitor a bundle the monitor cannot read.
+    #[test]
+    fn validate_bundle_accepts_only_readable_bundles() {
+        let bundle = build(ImageSpec {
+            name: "hello",
+            args: &[],
+            elf: b"_",
+        })
+        .unwrap();
+        validate_bundle(&bundle).unwrap();
+        for broken in [&bundle[..bundle.len() - 1], b"".as_slice()] {
+            let error = validate_bundle(broken).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
+    // Catches the monitor and `start` drifting apart on the control lines:
+    // the record, the registration and READY come out as the lines `start`
+    // accepts, and other events write nothing.
+    #[test]
+    fn handshake_writes_the_lines_start_accepts() {
+        let mut handshake = Handshake(Vec::new());
+        handshake.record("r-12-3-4").unwrap();
+        let state = minicontainer_runtime::InstanceState {
+            pid: 99,
+            token: 1,
+            comm: "qemu".into(),
+            image: "hello".into(),
+            started: 0,
+            payload: std::env::temp_dir().join("minicontainer-run-handshake"),
+        };
+        handshake.registered("i-99", &state).unwrap();
+        handshake
+            .push(&SessionEvent::Stdout(b"hi\n".to_vec()))
+            .unwrap();
+        handshake.push(&SessionEvent::Ready).unwrap();
+        assert_eq!(handshake.0, b"record r-12-3-4\ninstance i-99\nready\n");
+
+        let mut control = Control::default();
+        control.push(&handshake.0, 12).unwrap();
+        assert!(control.ready);
+    }
+
+    /// `script`を新しいprocess groupの`sh`で起動し、最初の行に書かれたPIDを読む。
+    fn spawn_group(script: &str) -> (Child, u32) {
+        let mut child = ProcessCommand::new("sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (child, line.trim().parse().unwrap())
+    }
+
+    /// processが終わったか。回収待ちのzombieもsignalは受けるため、Linuxでは
+    /// procfsのstateも見る。
+    fn gone(pid: u32) -> bool {
+        let signalable = unsafe { libc::kill(pid as i32, 0) } == 0;
+        !signalable
+            || std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit(')')
+                    .next()
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+            })
+    }
+
+    // Catches a failed start leaving the monitor's process group behind:
+    // SIGTERM goes to the whole group, not just the monitor, and the monitor
+    // is reaped before `cancel_monitor` returns.
+    #[test]
+    fn cancel_monitor_terminates_the_whole_group_and_reaps_the_monitor() {
+        // 監視役のprocess groupにいる子processを背景のsleepで模す。QEMUは
+        // 自分のgroupで動き、SIGTERMを受けた監視役のruntimeが転送して回収する。
+        let (mut monitor, grandchild) = spawn_group("sleep 30 & echo $!; wait");
+        cancel_monitor(&mut monitor, Duration::from_secs(5)).unwrap();
+        assert!(monitor.try_wait().unwrap().is_some());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gone(grandchild) {
+            assert!(
+                Instant::now() < deadline,
+                "pid {grandchild} survived the group SIGTERM"
+            );
+            std::thread::sleep(POLL);
+        }
+
+        // 既に回収した監視役には何も送らない。送れば存在しないgroupで失敗する。
+        let (mut exited, _) = spawn_group("echo $$");
+        exited.wait().unwrap();
+        cancel_monitor(&mut exited, Duration::ZERO).unwrap();
+    }
+
+    // Catches giving up before the budget, or waiting past it, when the
+    // monitor's group does not answer SIGTERM.
+    #[test]
+    fn cancel_monitor_gives_up_after_its_budget() {
+        // SIGTERMを無視する設定はexec後のsleepにも引き継がれる。
+        let (mut monitor, _) = spawn_group("trap '' TERM; sleep 30 & echo $!; wait");
+        let budget = Duration::from_millis(200);
+        let started = Instant::now();
+        let result = cancel_monitor(&mut monitor, budget);
+        let elapsed = started.elapsed();
+        // 後片付けはgroupごとSIGKILLで行う。
+        unsafe { libc::kill(-(monitor.id() as i32), libc::SIGKILL) };
+        monitor.wait().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(elapsed >= budget, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    // Catches `status` waiting without `--wait`, answering at once with it,
+    // or overstaying its deadline after the supervisor lets go of the record.
+    #[test]
+    fn status_answers_at_once_and_waits_only_with_wait() {
+        let store = LogStore::new("status");
+        let records = RunRecords::open(&store.0).unwrap();
+        let run = records.begin().unwrap();
+        let id = run.id().to_owned();
+        let long = Duration::from_secs(5);
+        let short = Duration::from_millis(100);
+
+        // 通常queryは実行中の記録を待たずに0で答える。
+        assert_eq!(
+            store.status(&id, false, long),
+            (0, "running\t-\t-\n".into(), String::new())
+        );
+
+        // `--wait`は期限まで待ち、実行中のまま125で終える。実行には触れない。
+        let started = Instant::now();
+        let (code, out, err) = store.status(&id, true, short);
+        assert!(started.elapsed() >= short);
+        assert_eq!((code, out.as_str()), (RUNTIME_EXIT, "running\t-\t-\n"));
+        assert!(err.starts_with("minictr: "), "{err}");
+        assert_eq!(records.observe(&id).unwrap(), RecordedObservation::Running);
+
+        // 待つ間に監視役が記録を手放せば、期限を待たずにunknownの125で終える。
+        let supervisor = std::thread::spawn(move || {
+            std::thread::sleep(short);
+            drop(run);
+        });
+        let started = Instant::now();
+        let answer = store.status(&id, true, long);
+        supervisor.join().unwrap();
+        assert!(started.elapsed() < long);
+        assert_eq!(
+            answer,
+            (RUNTIME_EXIT, "unknown\t-\t-\n".into(), String::new())
+        );
+        assert_eq!(
+            store.status(&id, false, long),
+            (RUNTIME_EXIT, "unknown\t-\t-\n".into(), String::new())
+        );
+
+        // 無い記録は読取失敗の125で、標準出力へは何も出さない。
+        let (code, out, err) = store.status("r-1-2-3", false, long);
+        assert_eq!((code, out.as_str()), (RUNTIME_EXIT, ""));
+        assert!(err.starts_with("minictr: "), "{err}");
+    }
+
+    // Catches `--wait` returning the guest code without being asked, or
+    // squeezing a code that does not fit an exit status into one.
+    #[test]
+    fn status_codes_follow_the_documented_table() {
+        let exited = |code| {
+            RecordedObservation::Finished(RecordedExit::Guest {
+                code,
+                process_exits: Vec::new(),
+            })
+        };
+        let failed = RecordedObservation::Finished(RecordedExit::HostFailure {
+            diagnostic: "qemu failed".into(),
+        });
+        let cases = [
+            (RecordedObservation::Running, false, 0),
+            (exited(42), false, 0),
+            (exited(0), true, 0),
+            (exited(42), true, 42),
+            (exited(255), true, 255),
+            (exited(256), true, RUNTIME_EXIT),
+            (exited(u32::MAX), true, RUNTIME_EXIT),
+            (failed.clone(), false, RUNTIME_EXIT),
+            (failed, true, RUNTIME_EXIT),
+            (RecordedObservation::Unknown, false, RUNTIME_EXIT),
+            (RecordedObservation::Unknown, true, RUNTIME_EXIT),
+        ];
+        for (observation, wait, expected) in cases {
+            assert_eq!(
+                status_code(&observation, wait),
+                expected,
+                "{observation:?} wait={wait}"
+            );
+        }
+        // 表せないcodeでも、CODE列は保存した値のまま出す。
+        assert_eq!(columns(&exited(256)), ("exited", "256".to_owned()));
     }
 }
