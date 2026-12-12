@@ -234,8 +234,10 @@ mod tests {
         "64287f614ec08171127db4f9e411767d2ea1d635b9ec560377e0cdbed7367eeb";
     const INDEX_DIGEST: &str = "f1eaff19e582d40560022d45a8819cfd28a657bd9f88c318008ef46f1759634c";
 
-    /// The golden fixture from the mapping reference: name `hello`, no
-    /// arguments, ELF bytes `0x00` through `0x0f`.
+    /// The mapping reference's golden input (name `hello`, no arguments, ELF
+    /// bytes `0x00` through `0x0f`) built with the pinned ABI minor. The
+    /// reference prints the digests of the ABI v1.0 build instead; see
+    /// `export_reproduces_the_mapping_reference_example`.
     fn golden_bundle() -> Vec<u8> {
         let elf: Vec<u8> = (0..16).collect();
         minicontainer_bundle::build(ImageSpec {
@@ -341,6 +343,97 @@ mod tests {
             verify_layout(&dest, &bundle, &exported, &config, &manifest, &index),
             Err(OciError::Readback { .. })
         ));
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // Catches the mapping reference drifting from what export writes: the
+    // reference computes its example from the checked-in ABI v1.0 bundle, so
+    // exporting that bundle must give every JSON document, digest, and size
+    // the reference prints, import back to the same bytes, and match the
+    // blobs that ORAS and Skopeo copied.
+    #[test]
+    fn export_reproduces_the_mapping_reference_example() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let bundle = fs::read(workspace.join("tests/fixtures/compat/minibundle-abi-v1.0.mcb"))
+            .expect("ABI v1.0 fixture");
+        let reference =
+            fs::read_to_string(workspace.join("docs/reference/minibundle-oci-mapping.md"))
+                .expect("mapping reference");
+        // Collapse whitespace runs so the layout listing's column padding
+        // does not matter.
+        let reference = reference.split_whitespace().collect::<Vec<_>>().join(" ");
+        let root = fixture_root();
+        let dest = root.join("layout");
+
+        let exported = export_bundle(&bundle, &dest).expect("export the v1.0 bundle");
+
+        let layer = format_digest(exported.layer);
+        let config = format_digest(exported.config);
+        let manifest = format_digest(exported.manifest);
+        let index = format_digest(exported.index);
+        let read = |relative: &str| fs::read(dest.join(relative)).expect("layout file");
+        let oci_layout = read("oci-layout");
+        let index_json = read("index.json");
+        let manifest_json = read(&format!("blobs/sha256/{manifest}"));
+        let config_json = read(&format!("blobs/sha256/{config}"));
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("UTF-8 JSON");
+        let bundle_digest = format_digest(
+            minicontainer_bundle::parse(&bundle)
+                .expect("parse the v1.0 bundle")
+                .header
+                .digest,
+        );
+        let expected = [
+            bundle.iter().map(|byte| format!("{byte:02x}")).collect(),
+            format!("例のbundle digestは`{bundle_digest}`、layer blob digestは`{layer}`"),
+            format!(
+                "`oci-layout`のbytesは次の{} bytesで固定である",
+                oci_layout.len()
+            ),
+            text(&oci_layout),
+            text(&config_json),
+            text(&manifest_json),
+            text(&index_json),
+            format!(
+                "configは{} bytesでdigest `{config}`、manifestは{} bytesでdigest `{manifest}`、indexは{} bytesでdigest `{index}`",
+                config_json.len(),
+                manifest_json.len(),
+                index_json.len()
+            ),
+            format!("oci-layout {} bytes（固定）", oci_layout.len()),
+            format!("index.json {} bytes、sha256:{index}", index_json.len()),
+            format!(
+                "blobs/sha256/{manifest} {} bytes（manifest）",
+                manifest_json.len()
+            ),
+            format!(
+                "blobs/sha256/{config} {} bytes（config）",
+                config_json.len()
+            ),
+            format!(
+                "blobs/sha256/{layer} {} bytes（MiniBundle layer）",
+                bundle.len()
+            ),
+        ];
+        for text in &expected {
+            assert!(
+                reference.contains(text.as_str()),
+                "the mapping reference lacks: {text}"
+            );
+        }
+
+        assert_eq!(crate::import_bundle(&dest), Ok(bundle.clone()));
+        for copy in ["oras-copy", "skopeo-copy"] {
+            for (hex, bytes) in [
+                (&manifest, &manifest_json),
+                (&config, &config_json),
+                (&layer, &bundle),
+            ] {
+                let path = format!("tests/fixtures/oci-interop/{copy}/blobs/sha256/{hex}");
+                let copied = fs::read(workspace.join(&path)).expect("interop blob");
+                assert_eq!(&copied, bytes, "{path}");
+            }
+        }
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
