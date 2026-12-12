@@ -408,10 +408,7 @@ fn execute_bundle(bytes: &[u8]) {
 /// までに復元したframeとevent、そのerror、errorがなければ終端での判定は、
 /// 区切り方に依存してはならない。食い違いはpanicとしてfindingになる。
 fn execute_uart(bytes: &[u8]) {
-    // 入力から決定性に分割点とsessionの種類を導く。
-    let mut choices = FuzzRng::new(fnv1a(bytes));
-    let chunks = uart_chunks(bytes, &mut choices);
-    let processes = choices.below(minios_abi::manifest::IMAGE_MAX_COUNT + 1);
+    let (chunks, processes) = uart_plan(bytes);
 
     assert_eq!(
         decode_uart(&[bytes]),
@@ -423,6 +420,15 @@ fn execute_uart(bytes: &[u8]) {
         replay_session(&chunks, processes),
         "session result depends on the UART chunk boundaries"
     );
+}
+
+/// 入力から決定性に分割点とsessionの種類を導く。sessionの種類は初期task数で、
+/// 0はmanifest v1のsession、1〜4はその数のtaskを持つmanifest v2のsessionである。
+fn uart_plan(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
+    let mut choices = FuzzRng::new(fnv1a(bytes));
+    let chunks = uart_chunks(bytes, &mut choices);
+    let processes = choices.below(minios_abi::manifest::IMAGE_MAX_COUNT + 1);
+    (chunks, processes)
 }
 
 /// `bytes`を1〜4個の連続したchunkへ分ける。空のchunkもありうる。
@@ -612,12 +618,33 @@ impl FuzzRng {
     }
 }
 
+/// 値を書き込む変異の候補。0と1、1 byteと2 byteの最大値、control frameの
+/// payload上限（64 KiB）の前後、u32の最大値を置く。
+const INTERESTING_VALUES: [u32; 8] = [
+    0,
+    1,
+    0xFF,
+    0xFFFF,
+    64 * 1024 - 1,
+    64 * 1024,
+    64 * 1024 + 1,
+    u32::MAX,
+];
+
 /// seedを変異させて一つの入力を作る。結果は`max_bytes`以下である。
 fn mutate(rng: &mut FuzzRng, seed: &[u8], max_bytes: usize) -> Vec<u8> {
     let mut bytes = seed.to_vec();
     bytes.truncate(max_bytes);
     // 空seedに有効な操作は挿入だけである。
     let op = if bytes.is_empty() { 2 } else { rng.below(8) };
+    apply_mutation(op, rng, &mut bytes);
+    bytes.truncate(max_bytes);
+    bytes
+}
+
+/// `op`番の変異を`bytes`へ一度適用する。0、1、3、5、6は空でない`bytes`を
+/// 前提とする。
+fn apply_mutation(op: usize, rng: &mut FuzzRng, bytes: &mut Vec<u8>) {
     match op {
         0 => {
             let index = rng.below(bytes.len());
@@ -653,17 +680,7 @@ fn mutate(rng: &mut FuzzRng, seed: &[u8], max_bytes: usize) -> Vec<u8> {
             bytes.swap(first, second);
         }
         _ => {
-            const INTERESTING: [u32; 8] = [
-                0,
-                1,
-                0xFF,
-                0xFFFF,
-                64 * 1024 - 1,
-                64 * 1024,
-                64 * 1024 + 1,
-                u32::MAX,
-            ];
-            let value = INTERESTING[rng.below(INTERESTING.len())];
+            let value = INTERESTING_VALUES[rng.below(INTERESTING_VALUES.len())];
             let width = if rng.below(2) == 0 { 2 } else { 4 };
             if bytes.len() >= width {
                 let position = rng.below(bytes.len() - width + 1);
@@ -674,8 +691,6 @@ fn mutate(rng: &mut FuzzRng, seed: &[u8], max_bytes: usize) -> Vec<u8> {
             }
         }
     }
-    bytes.truncate(max_bytes);
-    bytes
 }
 
 /// 割り当ての現在量とpeakを数える計測器。
@@ -1042,6 +1057,59 @@ mod tests {
         );
 
         assert_eq!(other.join().expect("the other thread finishes"), 64 << 20);
+        assert!(
+            matches!(outcome, GuardOutcome::Done { peak } if peak < 1 << 20),
+            "{outcome:?}"
+        );
+    }
+
+    // Catches a reallocation counted by the wrong amount: growing adds the
+    // bytes gained and shrinking releases the bytes given back, so the peak is
+    // what the task holds at its largest.
+    #[test]
+    fn guard_counts_reallocations_by_their_change_in_size() {
+        let outcome = run_guarded(
+            || {
+                let mut resized: Vec<u8> = Vec::with_capacity(10_000);
+                // 10,000 → 30,000 → 5,000 byteへ確保し直し、26,000 byteを足す。
+                resized.reserve_exact(30_000);
+                resized.shrink_to(5_000);
+                let added: Vec<u8> = Vec::with_capacity(26_000);
+                std::hint::black_box((&resized, &added));
+            },
+            Duration::from_secs(5),
+        );
+
+        assert!(
+            matches!(outcome, GuardOutcome::Done { peak: 31_000 }),
+            "{outcome:?}"
+        );
+    }
+
+    // Catches reallocations on other threads leaking into the peak: like
+    // allocations, only the worker thread's reallocations count.
+    #[test]
+    fn guard_ignores_reallocations_on_other_threads() {
+        let (started, wait_started) = mpsc::channel();
+        let (grown, wait_grown) = mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let mut large: Vec<u8> = Vec::with_capacity(1);
+            wait_started.recv().expect("the task starts");
+            large.reserve_exact(64 << 20);
+            grown.send(()).expect("the task waits");
+            large.capacity()
+        });
+        let outcome = run_guarded(
+            move || {
+                started.send(()).expect("the other thread waits");
+                wait_grown
+                    .recv()
+                    .expect("the other thread grows its buffer");
+            },
+            Duration::from_secs(5),
+        );
+
+        assert!(other.join().expect("the other thread finishes") >= 64 << 20);
         assert!(
             matches!(outcome, GuardOutcome::Done { peak } if peak < 1 << 20),
             "{outcome:?}"
@@ -1423,6 +1491,409 @@ mod tests {
             error.to_string(),
             "fuzz bundle found a failing input (panic: boom); reproduce with: cargo xtask fuzz --target bundle --input 'target/fuzz/bundle-seed-7.bin'"
         );
+    }
+
+    // Catches a default drifting from the table in
+    // docs/reference/security-testing.md, which documents each of them.
+    #[test]
+    fn defaults_match_the_security_testing_reference() {
+        assert_eq!(DEFAULT_SEED, 27);
+        assert_eq!(DEFAULT_ITERS, 10_000);
+        assert_eq!(DEFAULT_MAX_BYTES, 131_072);
+        assert_eq!(DEFAULT_INPUT_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(DEFAULT_ALLOC_CAP, 16_777_216);
+        assert_eq!(
+            (SMOKE_BUNDLE_ITERS, SMOKE_UART_ITERS, SMOKE_OCI_ITERS),
+            (500, 2_000, 2_000)
+        );
+        assert_eq!(SMOKE_TIME_LIMIT, Duration::from_secs(60));
+    }
+
+    // Catches a step of the documented xorshift64* generator changing: the
+    // default seed must keep producing the same reference stream.
+    #[test]
+    fn rng_is_the_documented_xorshift64_star() {
+        assert_eq!(
+            stream(FuzzRng::new(DEFAULT_SEED), 4),
+            [
+                0xdfad_ab1a_1d55_0c49,
+                0x7a2a_c64d_31ac_072c,
+                0x53fa_a154_fd49_62f7,
+                0x2eef_75b6_b767_0672,
+            ]
+        );
+    }
+
+    // Catches `below` collapsing to one value: its draws reach every value
+    // under the bound.
+    #[test]
+    fn rng_draws_reach_every_value_below_the_bound() {
+        let mut rng = FuzzRng::new(7);
+        let mut seen = [false; 5];
+        for _ in 0..200 {
+            seen[rng.below(5)] = true;
+        }
+
+        assert_eq!(seen, [true; 5]);
+    }
+
+    // Catches `bytes` drawing a word more than it needs: it spends one draw
+    // per started 8 bytes and none for zero bytes, so later draws stay in step.
+    #[test]
+    fn rng_bytes_spend_one_draw_per_started_word() {
+        let reference = stream(FuzzRng::new(5), 3);
+        let mut rng = FuzzRng::new(5);
+
+        assert!(rng.bytes(0).is_empty());
+        assert_eq!(rng.bytes(8), reference[0].to_le_bytes());
+        assert_eq!(rng.bytes(3), reference[1].to_le_bytes()[..3]);
+        assert_eq!(rng.next_u64(), reference[2]);
+    }
+
+    // Catches a change to the hash that seeds each UART input's chunk plan: a
+    // saved finding must replay with the same chunk boundaries, so the hash
+    // stays FNV-1a (64-bit) and matches its published test vectors.
+    #[test]
+    fn fnv1a_matches_the_published_test_vectors() {
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    // Catches built-in seeds that are not valid inputs, or a UART decode that
+    // reports nothing: each bundle seed parses, and each UART seed decodes to
+    // its frames with no error.
+    #[test]
+    fn builtin_seeds_are_valid_inputs_for_their_targets() {
+        for seed in builtin_seeds(FuzzTarget::Bundle) {
+            assert!(minicontainer_bundle::parse(&seed).is_ok());
+        }
+
+        let decoded: Vec<Vec<(FrameKind, Vec<u8>)>> = builtin_seeds(FuzzTarget::Uart)
+            .iter()
+            .map(|seed| {
+                let (frames, end) = decode_uart(&[seed]);
+                assert_eq!(end, Ok(()));
+                frames
+                    .into_iter()
+                    .map(|frame| (frame.kind, frame.payload))
+                    .collect()
+            })
+            .collect();
+        let ready = ReadyPayload {
+            abi_major: BOOT_ABI_MAJOR,
+            abi_minor: BOOT_ABI_MINOR,
+        }
+        .encode()
+        .to_vec();
+        assert_eq!(
+            decoded,
+            [
+                vec![(FrameKind::Stdout, b"fuzz-stdout".to_vec())],
+                vec![
+                    (FrameKind::Ready, vec![1, 0, 0, 0]),
+                    (FrameKind::Stdout, b" Out".to_vec()),
+                    (FrameKind::Exit, vec![0, 0, 0, 0]),
+                ],
+                vec![
+                    (FrameKind::Ready, ready),
+                    (FrameKind::Stdout, b"last words\n".to_vec()),
+                    (FrameKind::GuestError, b"MiniOS panic: fuzz".to_vec()),
+                ],
+            ]
+        );
+    }
+
+    // Catches UART plans that stop exercising some sessions or chunkings:
+    // across inputs every task count from 0 (manifest v1) to 4 and every chunk
+    // count from 1 to 4 appears, some plans really split the input, and the
+    // chunks always rebuild it.
+    #[test]
+    fn uart_plans_cover_every_session_and_chunk_count() {
+        let mut task_counts = [false; minios_abi::manifest::IMAGE_MAX_COUNT + 1];
+        let mut chunk_counts = [false; 5];
+        let mut split = false;
+        for length in 0..64_u8 {
+            let input: Vec<u8> = (0..length).collect();
+            let (chunks, processes) = uart_plan(&input);
+
+            assert_eq!(chunks.concat(), input);
+            task_counts[processes] = true;
+            chunk_counts[chunks.len()] = true;
+            split |= chunks.iter().filter(|chunk| !chunk.is_empty()).count() > 1;
+        }
+
+        assert_eq!(task_counts, [true; 5]);
+        assert_eq!(chunk_counts, [false, true, true, true, true]);
+        assert!(split);
+    }
+
+    // Catches the UART target skipping its decoder, or an allocation cap that
+    // rejects the peak it equals: decoding a 4 KiB payload peaks above 4 KiB,
+    // passes with the cap at exactly that peak, and is reported one byte below.
+    #[test]
+    fn the_alloc_cap_admits_a_peak_equal_to_it() {
+        let input = encode_frame(FrameKind::Stdout, &[b'x'; 4096]);
+        let timeout = Duration::from_secs(5);
+        let InputOutcome::Pass { peak_alloc } =
+            run_input(FuzzTarget::Uart, &input, timeout, usize::MAX)
+        else {
+            panic!("a valid UART input must pass");
+        };
+
+        assert!(peak_alloc >= 4096, "peak_alloc={peak_alloc}");
+        assert_eq!(
+            run_input(FuzzTarget::Uart, &input, timeout, peak_alloc),
+            InputOutcome::Pass { peak_alloc }
+        );
+        assert_eq!(
+            run_input(FuzzTarget::Uart, &input, timeout, peak_alloc - 1),
+            InputOutcome::OverAlloc {
+                peak: peak_alloc,
+                cap: peak_alloc - 1,
+            }
+        );
+    }
+
+    /// `op`番の変異を、seedの違う`FuzzRng`で`trials`回ずつ`input`へ適用する。
+    fn mutations(op: usize, input: &[u8], trials: u64) -> Vec<Vec<u8>> {
+        (0..trials)
+            .map(|seed| {
+                let mut bytes = input.to_vec();
+                apply_mutation(op, &mut FuzzRng::new(seed), &mut bytes);
+                bytes
+            })
+            .collect()
+    }
+
+    /// `longer`が`shorter`のどこか一か所へ`inserted`個のbyteを挟んだ形か。
+    fn is_insertion(shorter: &[u8], longer: &[u8], inserted: usize) -> bool {
+        longer.len() == shorter.len() + inserted
+            && (0..=shorter.len()).any(|position| {
+                longer[..position] == shorter[..position]
+                    && longer[position + inserted..] == shorter[position..]
+            })
+    }
+
+    // Catches `mutate` returning something unrelated to its seed: it cuts the
+    // seed to the limit, applies the one operation it draws, and cuts again.
+    #[test]
+    fn mutate_applies_the_drawn_operation_to_the_cut_seed() {
+        let seed = b"MiniContainer fuzz seed";
+        for rng_seed in 0..64 {
+            let mut rng = FuzzRng::new(rng_seed);
+            let op = rng.below(8);
+            let mut expected = seed[..16].to_vec();
+            apply_mutation(op, &mut rng, &mut expected);
+            expected.truncate(16);
+
+            assert_eq!(mutate(&mut FuzzRng::new(rng_seed), seed, 16), expected);
+        }
+    }
+
+    // Catches the bit-flip operation setting, clearing or shifting the wrong
+    // bit: it changes exactly one bit of one byte.
+    #[test]
+    fn the_bit_flip_operation_changes_exactly_one_bit() {
+        let input = [0x00, 0xFF, 0x5A, 0xA5];
+        for output in mutations(0, &input, 200) {
+            let flipped: u32 = input
+                .iter()
+                .zip(&output)
+                .map(|(before, after)| (before ^ after).count_ones())
+                .sum();
+
+            assert_eq!((output.len(), flipped), (input.len(), 1), "{output:?}");
+        }
+    }
+
+    // Catches the byte-replace operation touching more than one byte: it
+    // rewrites a single byte in place.
+    #[test]
+    fn the_byte_replace_operation_rewrites_one_byte_in_place() {
+        let input = [0_u8; 8];
+        let outputs = mutations(1, &input, 200);
+
+        for output in &outputs {
+            assert_eq!(output.len(), input.len());
+            assert!(
+                output.iter().filter(|byte| **byte != 0).count() <= 1,
+                "{output:?}"
+            );
+        }
+        assert!(outputs.iter().any(|output| output[..] != input));
+    }
+
+    // Catches the insert operation adding nothing or too much, or failing on
+    // the empty input that `mutate` can only grow by inserting: it splices one
+    // to eight new bytes into one position, the end of an empty input included.
+    #[test]
+    fn the_insert_operation_splices_one_to_eight_bytes() {
+        let input = b"abcdef";
+        for output in mutations(2, input, 200) {
+            let inserted = output.len().saturating_sub(input.len());
+
+            assert!((1..=8).contains(&inserted), "{output:?}");
+            assert!(is_insertion(input, &output, inserted), "{output:?}");
+        }
+
+        for output in mutations(2, b"", 50) {
+            assert!((1..=8).contains(&output.len()), "{output:?}");
+        }
+    }
+
+    // Catches the remove operation deleting nothing: it cuts one non-empty run
+    // out of the input.
+    #[test]
+    fn the_remove_operation_cuts_one_non_empty_run() {
+        let input = b"abcdef";
+        for output in mutations(3, input, 200) {
+            let removed = input.len().saturating_sub(output.len());
+
+            assert!(removed >= 1, "{output:?}");
+            assert!(is_insertion(&output, input, removed), "{output:?}");
+        }
+    }
+
+    // Catches the truncate operation never keeping the whole input, or failing
+    // on a one-byte input: it keeps a prefix of any length, all of it included.
+    #[test]
+    fn the_truncate_operation_keeps_any_prefix_up_to_the_whole_input() {
+        let outputs = mutations(4, b"a", 64);
+        assert!(outputs.iter().any(|output| output.is_empty()));
+        assert!(outputs.iter().any(|output| output == b"a"));
+        assert!(outputs.iter().all(|output| output.len() <= 1));
+
+        for output in mutations(4, b"abcdef", 64) {
+            assert!(b"abcdef".starts_with(&output), "{output:?}");
+        }
+    }
+
+    // Catches the duplicate operation inserting an empty or foreign run, or
+    // never inserting at the end: it copies a run of one to 32 input bytes to
+    // any position, the end included.
+    #[test]
+    fn the_duplicate_operation_copies_a_run_of_the_input_to_any_position() {
+        let input: Vec<u8> = (0..64).collect();
+        for output in mutations(5, &input, 200) {
+            let inserted = output.len().saturating_sub(input.len());
+
+            assert!((1..=32).contains(&inserted), "{output:?}");
+            assert!(
+                (0..=input.len()).any(|position| {
+                    let run = &output[position..position + inserted];
+                    output[..position] == input[..position]
+                        && output[position + inserted..] == input[position..]
+                        && input.windows(inserted).any(|window| window == run)
+                }),
+                "{output:?}"
+            );
+        }
+
+        // "a"を末尾へ写した結果だけが"aba"になる。
+        assert!(
+            mutations(5, b"ab", 200)
+                .iter()
+                .any(|output| output == b"aba")
+        );
+    }
+
+    // Catches the swap operation changing bytes instead of moving them: it
+    // exchanges the bytes at two positions.
+    #[test]
+    fn the_swap_operation_exchanges_two_bytes() {
+        let input = b"abcdef";
+        let outputs = mutations(6, input, 200);
+
+        for output in &outputs {
+            assert_eq!(output.len(), input.len());
+            let differing: Vec<usize> = (0..input.len())
+                .filter(|index| input[*index] != output[*index])
+                .collect();
+            match differing[..] {
+                [] => {}
+                [first, second] => assert_eq!(
+                    (output[first], output[second]),
+                    (input[second], input[first])
+                ),
+                _ => panic!("{output:?}"),
+            }
+        }
+        assert!(outputs.iter().any(|output| output != input));
+    }
+
+    // Catches the interesting-value operation growing an input it should
+    // overwrite, or never reaching some window: an input at least as long as
+    // the drawn width (2 or 4 bytes) keeps its length with a listed value in
+    // one window of that width, every such window is reached, and an input
+    // shorter than the width gets the four bytes of a listed value appended.
+    #[test]
+    fn the_interesting_value_operation_overwrites_or_appends_a_listed_value() {
+        let encodings: Vec<[u8; 4]> = INTERESTING_VALUES
+            .iter()
+            .map(|value| value.to_le_bytes())
+            .collect();
+        let holds_a_listed_value = |window: &[u8]| {
+            encodings
+                .iter()
+                .any(|encoding| *window == encoding[..window.len()])
+        };
+        // どの候補のbyteも0x5Aではないので、変わったbyteの範囲が書いた窓になる。
+        let input = [0x5A_u8; 8];
+        let mut windows = Vec::new();
+        for output in mutations(7, &input, 200) {
+            assert_eq!(output.len(), input.len(), "{output:?}");
+            let changed: Vec<usize> = (0..input.len())
+                .filter(|index| output[*index] != input[*index])
+                .collect();
+            let (position, width) = (changed[0], changed.len());
+            assert!(matches!(width, 2 | 4), "{output:?}");
+            assert_eq!(changed, (position..position + width).collect::<Vec<_>>());
+            assert!(holds_a_listed_value(&output[position..position + width]));
+            windows.push((width, position));
+        }
+        windows.sort_unstable();
+        windows.dedup();
+        let every_window: Vec<(usize, usize)> = (0..=6)
+            .map(|position| (2, position))
+            .chain((0..=4).map(|position| (4, position)))
+            .collect();
+        assert_eq!(windows, every_window);
+
+        // 2 byteの入力は、幅2なら全体を書き換え、幅4なら4 byteを足す。
+        let outputs = mutations(7, b"ab", 200);
+        for output in &outputs {
+            match output[..] {
+                [_, _] => assert!(holds_a_listed_value(output)),
+                [b'a', b'b', ..] if output.len() == 6 => {
+                    assert!(holds_a_listed_value(&output[2..]));
+                }
+                _ => panic!("{output:?}"),
+            }
+        }
+        assert!(outputs.iter().any(|output| output.len() == 2));
+        assert!(outputs.iter().any(|output| output.len() == 6));
+
+        for output in mutations(7, b"a", 50) {
+            assert_eq!(output.len(), 5, "{output:?}");
+            assert_eq!(output[0], b'a');
+            assert!(holds_a_listed_value(&output[1..]));
+        }
+    }
+
+    // Catches the interesting values drifting off the control frame payload
+    // limit: they probe the 64 KiB boundary from both sides.
+    #[test]
+    fn interesting_values_straddle_the_frame_payload_limit() {
+        use minios_abi::control::FRAME_MAX_PAYLOAD_LEN;
+
+        for value in [
+            FRAME_MAX_PAYLOAD_LEN - 1,
+            FRAME_MAX_PAYLOAD_LEN,
+            FRAME_MAX_PAYLOAD_LEN + 1,
+        ] {
+            assert!(INTERESTING_VALUES.contains(&value), "{value}");
+        }
     }
 
     /// testごとに一意な一時directory。Dropで後片付けする。
