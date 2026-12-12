@@ -123,3 +123,37 @@ impl Error for StoreError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches the error chain stopping at a store failure: a caller walking
+    // `Error::source` must reach the bundle or filesystem error that a store
+    // failure wraps, and nothing for failures without a cause.
+    #[test]
+    fn store_errors_expose_their_cause_as_the_source() {
+        let source = |error: &StoreError| error.source().map(ToString::to_string);
+        assert_eq!(
+            source(&StoreError::Bundle(BundleError::DigestMismatch)),
+            Some("MiniBundle SHA-256 digest mismatch".to_owned())
+        );
+        assert_eq!(
+            source(&StoreError::Io(io::Error::other("disk full"))),
+            Some("disk full".to_owned())
+        );
+        for error in [
+            StoreError::RootNotAbsolute,
+            StoreError::InvalidTag(ManifestError::InvalidName),
+            StoreError::UnsafeTagName,
+            StoreError::UnsafeStorePath,
+            StoreError::InvalidTagDigest,
+            StoreError::TagTooLarge,
+            StoreError::TagNotFound("hello".to_owned()),
+            StoreError::DigestPathMismatch,
+            StoreError::BlobReferenced,
+        ] {
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
+}
