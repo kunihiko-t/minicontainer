@@ -53,6 +53,7 @@ v1.2.0の後、mainには次の操作を加えた。これらはまだreleaseに
 - 記録IDを渡した監視起動の停止（`stop r-...`）
 - manifest v2 bundleの監視起動とdetached実行、`status`によるv2記録のPID別結果の表示
 - imageへ別のtagを付ける`image tag`
+- manifest v2 bundleの全imageを示す`image inspect`の追加行
 
 複数taskの規則は[複数taskの実行](multi-task.md)を、監視起動の規則は[監視起動と結果への再接続](supervised-v1.md)を、CLIの手順は[第9章](../guide/09-minictr-run.md)を参照する。
 

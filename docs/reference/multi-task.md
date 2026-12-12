@@ -22,7 +22,8 @@ stdin/EOFとdeadline、signal、process・一時fileの回収は既存foreground
 
 `image build-multi TAG --image NAME ELF ...`で複数imageを構築できる。
 引数の所属と入力規則は[CLI手順](../guide/09-minictr-run.md#複数imageのbundleを構築する)を参照する。
-`image inspect`のname/argsとOCI configは先頭imageの情報を使い、bundle layer自体は全imageのbytesを保持する。
+`image inspect`の先頭5行のname/argsとOCI configは先頭imageの情報を使い、bundle layer自体は全imageのbytesを保持する。
+`image inspect`はv2のbundleに限り、5行の後へ`images: N`と、初期PID順の`image PID: NAME args=K elf-bytes=B`を足す。
 OCI configから複数taskの構造を復元する契約は設けない。
 
 ## detached実行と監視起動

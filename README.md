@@ -251,7 +251,7 @@ scriptが依存してよいのは終了コードと標準出力の契約行だ�
 `image build`は静的RISC-V 64 ELFからMiniBundleを構築し、指定したタグでstoreへ登録する。
 `image import`は配布されたMiniBundleファイルを検証してから同じ形で登録し、manifestの名前は書き換えない。
 `image export`はタグまたは`sha256:`付きdigestで解決したbundleを検証して`--output`へ書き出す。出力先の上書きはしない。
-`image list`はタグの一覧、`image inspect`は`tag`、`name`、`digest`、`args`、`elf-bytes`の5行を出す。
+`image list`はタグの一覧、`image inspect`は`tag`、`name`、`digest`、`args`、`elf-bytes`の5行を出す。manifest v2のbundleでは、その後にimage数とimageごとの名前、引数の数、ELFのbyte数を足す。
 `image tag`はタグまたは`sha256:`付きdigestで解決したimageへ別のタグを付けて`TARGET sha256:<digest>`と出す。既存のTARGETは置き換える。
 `image remove`は指定タグだけを削除して`IMAGE removed`と出し、blobと他のタグは保持する。
 `image prune`は未参照blobの検出だけが既定動作であり、`--force`の指定時だけ削除する。削除前に参照を再確認し、部分失敗は個別に報告する。

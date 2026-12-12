@@ -160,6 +160,20 @@ elf-bytes: 4096
 
 manifest引数の内容は表示せず、件数だけを表示する。
 manifest v2では`name`と`args`は先頭imageの情報、`elf-bytes`は全imageのELF領域合計である。
+そのためv2のbundleでは、5行の後に`images`とimageごとの行を足す。
+imageの番号は起動時のPIDと同じであり、v1のbundleの出力は5行のまま変わらない。
+
+```text
+tag: tasks
+name: fault
+digest: sha256:<64桁の小文字16進数>
+args: 1
+elf-bytes: 8192
+images: 2
+image 0: fault args=1 elf-bytes=4096
+image 1: survivor args=0 elf-bytes=4096
+```
+
 複数taskの実行は[実行契約](../reference/multi-task.md)を参照する。
 未参照のtagは一覧に出るが、同じtagのinspectは`resolve`経由で失敗する。
 

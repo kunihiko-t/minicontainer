@@ -14,7 +14,7 @@ use std::{
 };
 
 use minicontainer_bundle::{
-    ImageSpec, MAX_BUNDLE_LEN, Store, TagRecord, build, format_digest, parse, parse_digest,
+    Bundle, ImageSpec, MAX_BUNDLE_LEN, Store, TagRecord, build, format_digest, parse, parse_digest,
 };
 use minicontainer_runtime::{
     DetachRequest, DetachedInstance, DetachedRuntime, HostSignal, InstanceDir,
@@ -1051,7 +1051,7 @@ pub fn inspect_resolved(
             return RUNTIME_EXIT;
         }
     };
-    let output = format!(
+    let mut output = format!(
         "tag: {tag}\nname: {name}\ndigest: sha256:{digest}\nargs: {args}\nelf-bytes: {elf}\n",
         tag = resolved.image,
         name = bundle.manifest.name(),
@@ -1059,6 +1059,12 @@ pub fn inspect_resolved(
         args = bundle.manifest.args().count(),
         elf = bundle.elf.len(),
     );
+    // v1の出力は安定した5行のまま変えない。v2では先頭5行が先頭imageと
+    // ELF領域合計しか表さないため、image数とimageごとの行を後ろへ足す。
+    // imageの番号は起動時のPIDと同じである。
+    if bundle.manifest.version() >= 2 {
+        output.push_str(&format_manifest_images(&bundle));
+    }
     if let Err(error) = stdout.write_all(output.as_bytes()) {
         let _ = writeln!(stderr, "minictr: failed to write stdout: {error}");
         return RUNTIME_EXIT;
@@ -1068,6 +1074,24 @@ pub fn inspect_resolved(
         return RUNTIME_EXIT;
     }
     0
+}
+
+/// manifestの`images: N`行と、imageごとの`image I: NAME args=K elf-bytes=B`行。
+/// `elf=`を持たないv1の単一imageはELF領域全体を占める。
+fn format_manifest_images(bundle: &Bundle<'_>) -> String {
+    let images: Vec<_> = bundle.manifest.images().collect();
+    let mut lines = format!("images: {}\n", images.len());
+    for (index, image) in images.iter().enumerate() {
+        let elf_bytes = image
+            .elf()
+            .map_or(bundle.elf.len() as u64, |range| range.end - range.start);
+        lines.push_str(&format!(
+            "image {index}: {name} args={args} elf-bytes={elf_bytes}\n",
+            name = image.name(),
+            args = image.args().count(),
+        ));
+    }
+    lines
 }
 
 /// `run`と同じQEMU program。runtimeの起動commandと対にする。
@@ -3952,6 +3976,63 @@ mod tests {
                 minicontainer_bundle::format_digest(header_digest),
             )
             .into_bytes()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches inspect hiding every image after the first of a manifest v2 bundle:
+    // the five stable lines stay and are followed by the image count and one line
+    // per image, numbered by the PID the image starts as.
+    #[test]
+    fn image_inspect_lists_each_image_of_a_v2_bundle() {
+        let id = NEXT_TEMP_STORE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "minictr-test-inspect-v2-store-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root).unwrap();
+        let bytes = minicontainer_bundle::build_multi(&[
+            ImageSpec {
+                name: "fault",
+                args: &["illegal"],
+                elf: b"ELF-fault",
+            },
+            ImageSpec {
+                name: "survivor",
+                args: &[],
+                elf: b"ELF-survivor-bytes",
+            },
+        ])
+        .unwrap();
+        let digest = store.import(&bytes).unwrap();
+        store.tag("tasks", digest).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = real_main(
+            [
+                OsString::from("image"),
+                OsString::from("inspect"),
+                OsString::from("--store"),
+                root.clone().into_os_string(),
+                OsString::from("tasks"),
+            ],
+            &UnusedEnv,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty());
+        assert_eq!(
+            String::from_utf8(stdout).unwrap(),
+            format!(
+                "tag: tasks\nname: fault\ndigest: sha256:{}\nargs: 1\nelf-bytes: 27\n\
+                 images: 2\nimage 0: fault args=1 elf-bytes=9\n\
+                 image 1: survivor args=0 elf-bytes=18\n",
+                minicontainer_bundle::format_digest(digest),
+            )
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
