@@ -311,12 +311,11 @@ impl ProcessControl for SystemProcess {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) if self.open_readers > 0 => {
-                    return Err(ProcessError::Read(io::Error::other(
-                        "process output reader channel closed unexpectedly",
-                    )));
-                }
-                Err(RecvTimeoutError::Disconnected) => {}
+                // stdoutとstderrを閉じた後もchildが動き続けると、全readerが
+                // 終わったchannelはすぐDisconnectedを返す。ここで待たないと、
+                // childの終了かdeadlineまでCPUを使い切る。readerが閉じる前の
+                // Disconnectedは、次の周回のtry_recvがerrorとして報告する。
+                Err(RecvTimeoutError::Disconnected) => thread::sleep(wait),
             }
         }
     }
@@ -428,8 +427,9 @@ mod tests {
     use crate::HostSignal;
     use std::{
         env,
+        error::Error as _,
         io::{self, Read, Write},
-        process::Command,
+        process::{Command, Stdio},
         sync::mpsc,
         time::{Duration, Instant},
     };
@@ -450,6 +450,23 @@ mod tests {
             }
             Ok("sleep") => std::thread::sleep(Duration::from_secs(5)),
             Ok("exit") => std::process::exit(23),
+            Ok("cat") => {
+                let mut input = Vec::new();
+                io::stdin().read_to_end(&mut input).unwrap();
+                io::stdout().write_all(&input).unwrap();
+                io::stdout().flush().unwrap();
+            }
+            Ok("linger") => {
+                // stdoutとstderrのpipeを手放した後も、しばらく動き続ける。
+                // SAFETY: fd 1と2はこのprocessのstdioで、閉じた後は使わない。
+                unsafe {
+                    libc::close(1);
+                    libc::close(2);
+                }
+                std::thread::sleep(Duration::from_millis(400));
+                // libtestは結果を閉じたstdoutへ書けないため、ここで終える。
+                std::process::exit(0);
+            }
             Ok("sleep-long") => std::thread::sleep(Duration::from_secs(30)),
             Ok("grandchild") => {
                 // 同じprocess groupに属する孫をspawnしてから寝る。group宛の
@@ -660,6 +677,156 @@ mod tests {
         ));
     }
 
+    // Catches ProcessError losing what failed or why: each variant names its
+    // step in the message that reaches the user, and the variants carrying an
+    // OS error keep it as their source.
+    #[test]
+    fn process_errors_name_the_failed_step_and_keep_the_os_error() {
+        let cases = [
+            (
+                ProcessError::Spawn(io::Error::other("e")),
+                "process spawn failed: e",
+            ),
+            (
+                ProcessError::Read(io::Error::other("e")),
+                "process output read failed: e",
+            ),
+            (
+                ProcessError::Wait(io::Error::other("e")),
+                "process wait failed: e",
+            ),
+            (
+                ProcessError::Terminate(io::Error::other("e")),
+                "process termination failed: e",
+            ),
+            (
+                ProcessError::Signal(io::Error::other("e")),
+                "process signal forward failed: e",
+            ),
+        ];
+        for (error, message) in cases {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(
+                error.source().map(ToString::to_string).as_deref(),
+                Some("e")
+            );
+        }
+        assert_eq!(
+            ProcessError::TimedOut.to_string(),
+            "process deadline elapsed"
+        );
+        assert!(ProcessError::TimedOut.source().is_none());
+    }
+
+    // Catches the child's stdin pipe never reaching the forwarder: the writer
+    // is handed out once, and bytes written to it arrive at the child, which
+    // sees EOF when the writer is dropped.
+    #[test]
+    fn take_stdin_hands_out_the_pipe_to_the_child_once() {
+        let mut child = spawn_helper("cat").unwrap();
+        let mut stdin = child
+            .take_stdin()
+            .expect("the first take must return the pipe");
+        assert!(child.take_stdin().is_none());
+        stdin.write_all(b"from the host\n").unwrap();
+        drop(stdin);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut uart = Vec::new();
+        loop {
+            match child.next_event(deadline).unwrap() {
+                ProcessEvent::Uart(bytes) => uart.extend(bytes),
+                ProcessEvent::Diagnostic(_) => {}
+                ProcessEvent::Exited(status) => {
+                    assert!(status.success);
+                    break;
+                }
+                ProcessEvent::TimedOut => panic!("the cat helper did not exit before the deadline"),
+            }
+        }
+        assert!(
+            uart.windows(b"from the host\n".len())
+                .any(|part| part == b"from the host\n")
+        );
+    }
+
+    // Catches next_event spinning on the reader channel once both readers
+    // closed: a child that closes stdout and stderr but keeps running must be
+    // waited for without burning a CPU, and its exit must still be reported.
+    #[test]
+    fn a_child_that_closes_its_output_early_is_waited_for_without_spinning() {
+        let mut child = spawn_helper("linger").unwrap();
+        let started = thread_cpu_time();
+
+        let event = child.wait_until(Duration::from_secs(5)).unwrap();
+
+        let spent = thread_cpu_time() - started;
+        assert_eq!(
+            event,
+            ProcessEvent::Exited(ProcessStatus {
+                code: Some(0),
+                success: true,
+            })
+        );
+        // helperは出力を閉じてから約400ms動く。待つ側が回り続ければ、その
+        // ほぼ全部をCPU時間として使う。
+        assert!(
+            spent < Duration::from_millis(200),
+            "waiting for the child used {spent:?} of CPU time"
+        );
+    }
+
+    // Catches a reader channel that closes while readers still count as open
+    // being waited out until the deadline: a reader that ends without sending
+    // its close message is reported as a read error at once.
+    #[test]
+    fn a_reader_channel_closed_before_its_readers_finish_is_a_read_error() {
+        let mut child = process_outside_its_own_group();
+
+        let error = child
+            .next_event(Instant::now() + Duration::from_secs(2))
+            .expect_err("a closed channel with open readers must fail");
+
+        assert!(matches!(error, ProcessError::Read(_)));
+        assert!(
+            error.to_string().contains("closed unexpectedly"),
+            "unexpected error: {error}"
+        );
+    }
+
+    // Catches the forced reap giving up when the child leads no process group
+    // (for example after moving itself to another group): the group kill
+    // fails with ESRCH, and the child itself must still be killed and reaped.
+    #[test]
+    fn terminate_and_reap_kills_a_child_that_leads_no_process_group() {
+        let mut child = process_outside_its_own_group();
+        let pid = child.id();
+
+        let status = child.terminate_and_reap().unwrap();
+
+        assert_eq!(
+            status,
+            ProcessStatus {
+                code: None,
+                success: false,
+            }
+        );
+        assert!(!pid_is_alive(pid));
+    }
+
+    // Catches the reap returning while the output reader threads still run:
+    // once terminate_and_reap returns, both readers have been joined and no
+    // stream counts as open.
+    #[test]
+    fn terminate_and_reap_joins_both_output_readers() {
+        let mut child = spawn_helper("sleep").unwrap();
+
+        child.terminate_and_reap().unwrap();
+
+        assert!(child.readers.is_empty());
+        assert_eq!(child.open_readers, 0);
+    }
+
     /// helperがprintした`grandchild <pid>`行をUART eventから読み取る。
     fn read_grandchild_pid(child: &mut SystemProcess) -> u32 {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -719,6 +886,50 @@ mod tests {
             ])
             .env(HELPER_ENV, mode);
         SystemProcess::spawn(command)
+    }
+
+    /// 自分のprocess groupを持たないhelperを、readerなしのSystemProcessで
+    /// 包む。reader channelは送信側を持たないため、最初から閉じている。
+    fn process_outside_its_own_group() -> SystemProcess {
+        let executable = env::current_exe().expect("the test binary path must exist");
+        let child = Command::new(executable)
+            .args([
+                "--ignored",
+                "--exact",
+                "process::tests::process_helper",
+                "--nocapture",
+            ])
+            .env(HELPER_ENV, "sleep")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the helper must spawn");
+        let (_, reader_events) = mpsc::channel();
+        SystemProcess {
+            child,
+            reader_events,
+            readers: Vec::new(),
+            open_readers: 2,
+            observed_status: None,
+            reaped_status: None,
+        }
+    }
+
+    /// 呼び出したthreadがこれまでに使ったCPU時間。
+    fn thread_cpu_time() -> Duration {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time`は書き込める`timespec`で、CLOCK_THREAD_CPUTIME_IDは
+        // 呼び出したthread自身の時計を指す。
+        let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        assert_eq!(result, 0, "clock_gettime must read the thread clock");
+        Duration::new(
+            u64::try_from(time.tv_sec).expect("the thread clock is not negative"),
+            u32::try_from(time.tv_nsec).expect("nanoseconds fit in u32"),
+        )
     }
 
     fn pid_is_alive(pid: u32) -> bool {
