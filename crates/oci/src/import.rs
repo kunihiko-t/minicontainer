@@ -196,12 +196,6 @@ fn read_blob(
         .get("size")
         .and_then(JsonValue::as_u64)
         .ok_or_else(|| shape(&format!("{role} size must be a plain integer")))?;
-    if expected_size > limit {
-        return Err(OciError::TooLarge {
-            path: dir.to_owned(),
-            limit,
-        });
-    }
     let digest = entry
         .get("digest")
         .and_then(JsonValue::as_str)
@@ -209,6 +203,14 @@ fn read_blob(
     let hex =
         decode_digest(digest).ok_or_else(|| shape(&format!("{role} digest is not sha256 hex")))?;
     let relative = PathBuf::from(format!("blobs/sha256/{hex}"));
+    // A declared size over the limit stops the import before the blob is
+    // read, and the error names that blob rather than the layout root.
+    if expected_size > limit {
+        return Err(OciError::TooLarge {
+            path: dir.join(&relative),
+            limit,
+        });
+    }
     let bytes = read(&relative, limit)?;
     let actual_size = bytes.len() as u64;
     if actual_size != expected_size {
@@ -397,12 +399,20 @@ fn fs_symlink_metadata(path: &Path) -> Result<std::fs::Metadata, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export_bundle;
-    use minicontainer_bundle::ImageSpec;
+    use crate::{
+        export_bundle,
+        json::{render_config, render_index, render_manifest, render_oci_layout},
+    };
+    use minicontainer_bundle::{ImageSpec, MAX_BUNDLE_LEN};
     use std::{
+        cell::RefCell,
+        collections::BTreeMap,
         fs,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    /// An in-memory layout keyed by paths relative to the layout root.
+    type Files = BTreeMap<PathBuf, Vec<u8>>;
 
     const LAYER_DIGEST: &str = "5b5bfa03d58cf705f1e4b2b25c7deff040dacd6d07c9530bb413af759873b07d";
     const CONFIG_DIGEST: &str = "883d7fa4996b5ab067214dd9b4d64a83805f61bbef9ff30912067d88e9247835";
@@ -708,7 +718,16 @@ mod tests {
     fn import_rejects_missing_and_oversized_files() {
         let root = fixture_root();
         let layout = golden_layout(&root);
-        fs::remove_file(layout.join("index.json")).expect("remove index");
+        let index_path = layout.join("index.json");
+        fs::write(&index_path, vec![b' '; MAX_JSON_LEN as usize + 1]).expect("oversized index");
+        assert_eq!(
+            import_bundle(&layout),
+            Err(OciError::TooLarge {
+                path: index_path.clone(),
+                limit: MAX_JSON_LEN,
+            })
+        );
+        fs::remove_file(&index_path).expect("remove index");
         assert!(matches!(
             import_bundle(&layout),
             Err(OciError::Layout { .. })
@@ -718,6 +737,324 @@ mod tests {
             Err(OciError::Layout { .. })
         ));
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // Catches the oci-layout check being skipped: a version other than the
+    // string 1.0.0, or none at all, is refused before index.json is read.
+    #[test]
+    fn import_rejects_an_oci_layout_without_version_1_0_0() {
+        let layer = golden_bundle();
+        for document in [
+            "{\"imageLayoutVersion\":\"1.1.0\"}",
+            "{\"imageLayoutVersion\":1}",
+            "{}",
+        ] {
+            let mut files = memory_layout(config_for(&layer).as_bytes(), &layer);
+            files.insert(PathBuf::from("oci-layout"), document.as_bytes().to_vec());
+
+            let (result, reads) = import_memory(&files);
+
+            assert_eq!(
+                result,
+                Err(shape("oci-layout must declare imageLayoutVersion 1.0.0")),
+                "{document}"
+            );
+            assert_eq!(reads, [PathBuf::from("oci-layout")], "{document}");
+        }
+    }
+
+    // Catches the declared-size check being skipped: a descriptor that
+    // declares more than its limit is refused with the blob's own path before
+    // the blob is read, for the manifest, the config, and the layer alike.
+    #[test]
+    fn import_refuses_a_declared_size_over_the_limit_without_reading_the_blob() {
+        let layer = golden_bundle();
+        let config = config_for(&layer);
+        let config_hex = format_digest(digest_of(config.as_bytes()));
+        let layer_hex = format_digest(digest_of(&layer));
+        let blobs = || {
+            [
+                (config_hex.clone(), config.as_bytes().to_vec()),
+                (layer_hex.clone(), layer.clone()),
+            ]
+        };
+        let config_len = config.len() as u64;
+        let layer_len = layer.len() as u64;
+        let cases = [
+            (
+                render_manifest(&config_hex, MAX_JSON_LEN + 1, &layer_hex, layer_len),
+                &config_hex,
+                MAX_JSON_LEN,
+            ),
+            (
+                render_manifest(&config_hex, config_len, &layer_hex, MAX_BUNDLE_LEN + 1),
+                &layer_hex,
+                MAX_BUNDLE_LEN,
+            ),
+        ];
+        for (manifest, hex, limit) in cases {
+            let (result, reads) = import_memory(&with_manifest(manifest.into_bytes(), blobs()));
+
+            assert_eq!(
+                result,
+                Err(OciError::TooLarge {
+                    path: Path::new("memory").join(blob_path(hex)),
+                    limit,
+                })
+            );
+            assert!(!reads.contains(&blob_path(hex)), "{reads:?}");
+        }
+
+        let manifest = render_manifest(&config_hex, config_len, &layer_hex, layer_len);
+        let manifest_hex = format_digest(digest_of(manifest.as_bytes()));
+        let mut files = with_manifest(manifest.into_bytes(), blobs());
+        files.insert(
+            PathBuf::from("index.json"),
+            render_index(&manifest_hex, MAX_JSON_LEN + 1).into_bytes(),
+        );
+
+        let (result, reads) = import_memory(&files);
+
+        assert_eq!(
+            result,
+            Err(OciError::TooLarge {
+                path: Path::new("memory").join(blob_path(&manifest_hex)),
+                limit: MAX_JSON_LEN,
+            })
+        );
+        assert!(!reads.contains(&blob_path(&manifest_hex)), "{reads:?}");
+    }
+
+    // Catches a limit check that refuses a file of exactly its limit: with
+    // oci-layout, index.json, the manifest, and the config each padded to
+    // MAX_JSON_LEN bytes, the layout still imports.
+    #[test]
+    fn import_accepts_json_documents_of_exactly_max_json_len_bytes() {
+        let layer = golden_bundle();
+        let config = padded(&config_for(&layer), MAX_JSON_LEN);
+        let config_hex = format_digest(digest_of(&config));
+        let layer_hex = format_digest(digest_of(&layer));
+        let manifest = padded(
+            &render_manifest(&config_hex, MAX_JSON_LEN, &layer_hex, layer.len() as u64),
+            MAX_JSON_LEN,
+        );
+        let manifest_hex = format_digest(digest_of(&manifest));
+        let mut files = with_manifest(manifest, [(config_hex, config), (layer_hex, layer.clone())]);
+        files.insert(
+            PathBuf::from("oci-layout"),
+            padded(&render_oci_layout(), MAX_JSON_LEN),
+        );
+        files.insert(
+            PathBuf::from("index.json"),
+            padded(&render_index(&manifest_hex, MAX_JSON_LEN), MAX_JSON_LEN),
+        );
+        let at_limit = files
+            .values()
+            .filter(|bytes| bytes.len() as u64 == MAX_JSON_LEN)
+            .count();
+        assert_eq!(at_limit, 4);
+
+        let (result, _) = import_memory(&files);
+
+        assert_eq!(result, Ok(layer));
+    }
+
+    // Catches the config platform check accepting a half match: with the
+    // index hint intact, a config that names another architecture or another
+    // OS is refused on its own.
+    #[test]
+    fn import_rejects_a_config_for_another_architecture_or_os() {
+        let layer = golden_bundle();
+        let golden = config_for(&layer);
+        for (config, architecture, os) in [
+            (
+                golden.replace("\"riscv64\"", "\"amd64\""),
+                "amd64",
+                "minios",
+            ),
+            (
+                golden.replace("\"minios\"", "\"linux\""),
+                "riscv64",
+                "linux",
+            ),
+        ] {
+            let (result, _) = import_memory(&memory_layout(config.as_bytes(), &layer));
+
+            assert_eq!(
+                result,
+                Err(OciError::UnsupportedPlatform {
+                    architecture: architecture.to_owned(),
+                    os: os.to_owned(),
+                }),
+                "{config}"
+            );
+        }
+    }
+
+    // Catches a config copy that disagrees with the bundle being accepted: a
+    // second Entrypoint element, different Cmd arguments, a diff_id for
+    // another layer, and a second diff_id are each refused.
+    #[test]
+    fn import_rejects_a_config_that_disagrees_with_the_bundle() {
+        let layer = golden_bundle();
+        let layer_hex = format_digest(digest_of(&layer));
+        let golden = config_for(&layer);
+        let one_diff_id = format!("\"diff_ids\":[\"sha256:{layer_hex}\"]");
+        let two_diff_ids = format!("\"diff_ids\":[\"sha256:{layer_hex}\",\"sha256:{layer_hex}\"]");
+        for (config, message) in [
+            (
+                golden.replace("[\"hello\"]", "[\"hello\",\"hello\"]"),
+                "config Entrypoint must hold the bundle name",
+            ),
+            (
+                render_config("hello", &["extra"], &layer_hex),
+                "config Cmd must hold the bundle arguments",
+            ),
+            (
+                render_config("hello", &[], &"0".repeat(64)),
+                "config diff_ids must hold the layer digest",
+            ),
+            (
+                golden.replace(&one_diff_id, &two_diff_ids),
+                "config diff_ids must hold the layer digest",
+            ),
+        ] {
+            assert_ne!(config, golden);
+
+            let (result, _) = import_memory(&memory_layout(config.as_bytes(), &layer));
+
+            assert_eq!(result, Err(mismatch(message)), "{config}");
+        }
+    }
+
+    // Catches the path check letting through a relative path that is not
+    // plain names: `..` and `.` are refused even where they resolve inside
+    // the layout, and so is an absolute path to a file in it.
+    #[test]
+    fn read_layout_file_refuses_anything_but_plain_names() {
+        let root = fixture_root();
+        let layout = golden_layout(&root);
+        let canonical = canonical_root(&layout).expect("canonical root");
+        assert!(
+            read_layout_file(&layout, &canonical, Path::new("index.json"), MAX_JSON_LEN).is_ok()
+        );
+        let absolute = canonical.join("index.json");
+
+        for relative in [
+            Path::new("blobs/../index.json"),
+            Path::new("./index.json"),
+            absolute.as_path(),
+        ] {
+            assert_eq!(
+                read_layout_file(&layout, &canonical, relative, MAX_JSON_LEN),
+                Err(OciError::UnsafePath {
+                    path: layout.join(relative),
+                }),
+                "{}",
+                relative.display()
+            );
+        }
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // Catches the size checks refusing a file of exactly its limit, or the
+    // bounded read stopping short: a file of `limit` bytes reads whole, and
+    // the same file is refused under a limit one byte smaller.
+    #[test]
+    fn read_layout_file_reads_a_file_of_exactly_its_limit() {
+        let root = fixture_root();
+        let layout = golden_layout(&root);
+        let canonical = canonical_root(&layout).expect("canonical root");
+        let expected = render_oci_layout().into_bytes();
+        let limit = expected.len() as u64;
+        let relative = Path::new("oci-layout");
+
+        assert_eq!(
+            read_layout_file(&layout, &canonical, relative, limit),
+            Ok(expected)
+        );
+        assert_eq!(
+            read_layout_file(&layout, &canonical, relative, limit - 1),
+            Err(OciError::TooLarge {
+                path: layout.join(relative),
+                limit: limit - 1,
+            })
+        );
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    /// Path of one blob relative to the layout root.
+    fn blob_path(hex: &str) -> PathBuf {
+        PathBuf::from(format!("blobs/sha256/{hex}"))
+    }
+
+    /// The golden config, rendered for `layer`.
+    fn config_for(layer: &[u8]) -> String {
+        render_config("hello", &[], &format_digest(digest_of(layer)))
+    }
+
+    /// `document` followed by spaces up to exactly `len` bytes.
+    fn padded(document: &str, len: u64) -> Vec<u8> {
+        let mut bytes = document.as_bytes().to_vec();
+        bytes.resize(usize::try_from(len).expect("len fits"), b' ');
+        bytes
+    }
+
+    /// A layout whose manifest pins `config` and `layer` at their real sizes.
+    fn memory_layout(config: &[u8], layer: &[u8]) -> Files {
+        let config_hex = format_digest(digest_of(config));
+        let layer_hex = format_digest(digest_of(layer));
+        let manifest = render_manifest(
+            &config_hex,
+            config.len() as u64,
+            &layer_hex,
+            layer.len() as u64,
+        );
+        with_manifest(
+            manifest.into_bytes(),
+            [(config_hex, config.to_vec()), (layer_hex, layer.to_vec())],
+        )
+    }
+
+    /// A layout around one manifest: the index pins the manifest at its real
+    /// size, and each `(hex, bytes)` lands at `blobs/sha256/<hex>`.
+    fn with_manifest(
+        manifest: Vec<u8>,
+        blobs: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Files {
+        let manifest_hex = format_digest(digest_of(&manifest));
+        let index = render_index(&manifest_hex, manifest.len() as u64);
+        let mut files = Files::from([
+            (
+                PathBuf::from("oci-layout"),
+                render_oci_layout().into_bytes(),
+            ),
+            (PathBuf::from("index.json"), index.into_bytes()),
+            (blob_path(&manifest_hex), manifest),
+        ]);
+        files.extend(
+            blobs
+                .into_iter()
+                .map(|(hex, bytes)| (blob_path(&hex), bytes)),
+        );
+        files
+    }
+
+    /// Imports `files` under the label `memory`, returning the result and
+    /// every path the import asked for, in order.
+    fn import_memory(files: &Files) -> (Result<Vec<u8>, OciError>, Vec<PathBuf>) {
+        let reads = RefCell::new(Vec::new());
+        let result = import_bundle_with(Path::new("memory"), |relative, _| {
+            reads.borrow_mut().push(relative.to_owned());
+            files
+                .get(relative)
+                .cloned()
+                .ok_or_else(|| OciError::Layout {
+                    path: relative.to_owned(),
+                    message: "absent".to_owned(),
+                })
+        });
+        (result, reads.into_inner())
     }
 
     fn fixture_root() -> PathBuf {
