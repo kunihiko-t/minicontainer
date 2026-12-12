@@ -2454,6 +2454,64 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // Catches the final save refusing a run that used its whole log budget:
+    // output of exactly 1 MiB (the record's MAX_LOG) across both streams is
+    // confirmed, and the logs keep every byte.
+    #[test]
+    fn recording_confirms_a_run_that_logged_its_whole_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "minicontainer-record-budget-{}",
+            std::process::id()
+        ));
+        let records = crate::RunRecords::open(&root).unwrap();
+        let run = records.begin().unwrap();
+        let id = run.id().to_owned();
+        let chunk = vec![b'o'; minios_abi::control::FRAME_MAX_PAYLOAD_LEN as usize];
+        let mut stream = ready_frame();
+        for _ in 0..15 {
+            stream.extend(frame(FrameKind::Stdout, &chunk));
+        }
+        stream.extend(frame(FrameKind::Stdout, &chunk[1..]));
+        stream.extend(frame(FrameKind::Stderr, b"e"));
+        stream.extend(frame(FrameKind::Exit, &0u32.to_le_bytes()));
+        let backend = FakeBackend::events(
+            Rc::new(RefCell::new(Vec::new())),
+            Rc::new(RefCell::new(None)),
+            vec![
+                ProcessEvent::Uart(stream),
+                ProcessEvent::Exited(successful_process()),
+            ],
+        );
+        run.supervise(
+            &Runtime::new(backend),
+            RunRequest {
+                bundle: &valid_bundle(),
+                kernel: std::path::Path::new("kernel"),
+                deadline: Duration::from_secs(1),
+                resources: QemuResources::DEFAULT,
+                input: None,
+                interrupts: None,
+                instances: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            records.observe(&id).unwrap(),
+            crate::RecordedObservation::Finished(crate::RecordedExit::Guest {
+                code: 0,
+                process_exits: vec![]
+            })
+        );
+        let stdout = records.read_log(&id, crate::RecordStream::Stdout).unwrap();
+        assert_eq!(stdout.len(), 1024 * 1024 - 1);
+        assert_eq!(
+            records.read_log(&id, crate::RecordStream::Stderr).unwrap(),
+            b"e"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn recording_keeps_cleanup_failure_as_host_failure() {
         let root = std::env::temp_dir().join(format!(
