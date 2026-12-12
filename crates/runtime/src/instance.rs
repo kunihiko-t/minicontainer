@@ -18,8 +18,6 @@ use std::{
 
 /// state fileのversion行。先頭が一致しないfileはcorruptとして扱う。
 const STATE_VERSION: &[u8] = b"minicontainer-state-v1\n";
-/// state fileの上限。version行と4行のfieldを超える正当な内容は存在しない。
-const MAX_STATE_LEN: u64 = 1024;
 /// instance file名の接頭辞。
 pub(crate) const INSTANCE_PREFIX: &str = "i-";
 /// instance file名の接尾辞。
@@ -29,6 +27,26 @@ const MAX_IMAGE_LEN: usize = 128;
 /// comm名の上限byte数。kernelの`comm`は15byteへ切り詰められるため、
 /// これを超える記録は手作りのfileだけでありcorruptとして扱う。
 const MAX_COMM_LEN: usize = 64;
+/// payload pathの上限byte数。
+const MAX_PAYLOAD_LEN: usize = 1024;
+/// 10進で書いたu32とu64の最大の桁数。
+const U32_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
+const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+/// state fileの上限。version行と、各fieldが上限の長さを持つ6行の合計であり、
+/// `register`が書けるstateはすべてこれに収まる。
+const MAX_STATE_LEN: u64 = (STATE_VERSION.len()
+    + "pid=\n".len()
+    + U32_DIGITS
+    + "token=\n".len()
+    + U64_DIGITS
+    + "comm=\n".len()
+    + MAX_COMM_LEN
+    + "image=\n".len()
+    + MAX_IMAGE_LEN
+    + "started=\n".len()
+    + U64_DIGITS
+    + "payload=\n".len()
+    + MAX_PAYLOAD_LEN) as u64;
 /// atomic書き込みの一時file名が衝突したときの再試行回数。
 const TEMP_CREATE_ATTEMPTS: usize = 8;
 /// kernelがprocessの`comm`へ保持するbyte数の上限 (TASK_COMM_LEN-1)。spawn
@@ -221,8 +239,8 @@ impl InstanceDir {
     /// この確認を省くと消えてしまう名前を記録して永久にstaleと誤判定する。
     ///
     /// `payload`はこのrun用の一時directoryであり、後の`stop`が回収対象を
-    /// 知るために記録する。改行を含む・非UTF-8・相対pathはstate fileへ
-    /// 書けないため`UnsafePath`で拒否する。
+    /// 知るために記録する。改行を含む・非UTF-8・相対path・1,024 byteを
+    /// 超えるpathはstate fileへ書けないため`UnsafePath`で拒否する。
     ///
     /// process identityを取得できないplatform、既に死亡したprocess、期限
     /// 内に期待するcommへexecしなかったprocessは`UnverifiableProcess`で
@@ -431,7 +449,7 @@ fn read_state_bytes(path: &Path) -> io::Result<Vec<u8>> {
     if bytes.len() as u64 > MAX_STATE_LEN {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "instance state exceeds 1 KiB",
+            "instance state exceeds the largest valid state",
         ));
     }
     Ok(bytes)
@@ -499,7 +517,6 @@ fn epoch_secs() -> u64 {
 /// あることだけを要求し、実際に削除してよいかの判断は`stop`がbasenameと
 /// 親dirで別途行う。
 fn validate_payload(text: &str) -> Option<PathBuf> {
-    const MAX_PAYLOAD_LEN: usize = 1024;
     if text.is_empty() || text.len() > MAX_PAYLOAD_LEN {
         return None;
     }
@@ -609,8 +626,16 @@ pub(crate) fn probe_identity(pid: u32) -> Probe {
 /// 返し、ESRCHが不存在、成功とEPERMが存在を示す。
 #[cfg(unix)]
 pub(crate) fn process_exists(pid: u32) -> bool {
+    // `kill`は0を自分のprocess group、負の値をgroupか全processとして読む。
+    // 0とpid_tで負になる値は一つのprocessを指さないため、存在しないとする。
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
     // SAFETY: signal 0は配送されず、pidの存否確認だけに使う。
-    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+    if unsafe { libc::kill(pid, 0) } == 0 {
         return true;
     }
     io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
@@ -755,16 +780,17 @@ fn atomic_write(destination: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstanceDir, InstanceError, InstanceRow, InstanceState, InstanceStatus, STATE_SUFFIX,
+        InstanceDir, InstanceError, InstanceRow, InstanceState, InstanceStatus, MAX_STATE_LEN,
+        STATE_SUFFIX,
     };
     use std::{
         env,
         ffi::OsStr,
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         sync::atomic::{AtomicU64, Ordering},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     const HELPER_ENV: &str = "MINICONTAINER_INSTANCE_HELPER";
@@ -871,6 +897,13 @@ mod tests {
         InstanceDir::open(&root.0).expect("a scratch store root must open")
     }
 
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock must be after the epoch")
+            .as_secs()
+    }
+
     /// sleeperがspawnするprogram (このtest binary自身) のpath。`register`
     /// はexec完了をcomm名で確認するため、呼び出し側がspawn時のprogramを
     /// そのまま渡す必要がある。
@@ -960,12 +993,26 @@ mod tests {
             payload: PathBuf::from("/tmp/run"),
         }
         .encode();
+        let with_comm = |comm: &str| {
+            format!(
+                "minicontainer-state-v1\npid=1\ntoken=2\ncomm={comm}\nimage=i\nstarted=3\npayload=/r\n"
+            )
+        };
+        let empty_comm = with_comm("");
+        let long_comm = with_comm(&"c".repeat(65));
+        let long_payload = format!(
+            "minicontainer-state-v1\npid=1\ntoken=2\ncomm=q\nimage=i\nstarted=3\npayload=/{}\n",
+            "p".repeat(1024)
+        );
 
         for (name, bytes) in [
             (
                 "wrong version",
                 b"minicontainer-state-v2\npid=1\n".as_slice(),
             ),
+            ("empty comm", empty_comm.as_bytes()),
+            ("comm over 64 bytes", long_comm.as_bytes()),
+            ("payload over 1024 bytes", long_payload.as_bytes()),
             ("empty", b"".as_slice()),
             (
                 "missing field",
@@ -1001,6 +1048,62 @@ mod tests {
         assert_eq!(InstanceState::parse(&good).unwrap().pid, 1);
     }
 
+    // Catches a read limit below the largest state that register can write:
+    // with every field at its limit, a 1024-byte payload path among them, the
+    // file must still list as a known row rather than as corrupt.
+    #[test]
+    fn a_state_with_every_field_at_its_limit_lists_as_known() {
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let largest = InstanceState {
+            pid: u32::MAX,
+            token: u64::MAX,
+            comm: "c".repeat(64),
+            image: "i".repeat(128),
+            started: u64::MAX,
+            payload: PathBuf::from(format!("/{}", "p".repeat(1023))),
+        };
+        let bytes = largest.encode();
+        fs::write(root.0.join("run").join("i-4294967295.state"), &bytes).unwrap();
+
+        assert_eq!(
+            dir.list().unwrap(),
+            vec![InstanceRow::Known {
+                id: "i-4294967295".to_owned(),
+                state: largest,
+                status: InstanceStatus::Stale,
+            }]
+        );
+        // 読み取り上限はこの最大のstateにちょうど一致する。
+        assert_eq!(bytes.len() as u64, MAX_STATE_LEN);
+    }
+
+    // Catches renaming the STATE column values that `minictr ps` prints.
+    #[test]
+    fn statuses_print_as_live_and_stale() {
+        assert_eq!(InstanceStatus::Live.name(), "live");
+        assert_eq!(InstanceStatus::Stale.name(), "stale");
+    }
+
+    // Catches dropping the io::Error behind InstanceError::Io from the error
+    // chain, or giving the other variants a source they do not have.
+    #[test]
+    fn only_io_errors_carry_a_source() {
+        use std::error::Error as _;
+        let io = InstanceError::Io(std::io::Error::other("disk full"));
+        assert_eq!(
+            io.source().map(ToString::to_string).as_deref(),
+            Some("disk full")
+        );
+        for error in [
+            InstanceError::UnsafePath,
+            InstanceError::UnsafeImage,
+            InstanceError::UnverifiableProcess,
+        ] {
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
+
     // Catches following a symlinked root or run directory outside the store.
     #[test]
     #[cfg(unix)]
@@ -1024,6 +1127,32 @@ mod tests {
         ));
     }
 
+    // Catches refusing to create a missing store or to reopen an existing one,
+    // and accepting a store root or a run directory that is a regular file.
+    #[test]
+    fn open_creates_or_reopens_the_store_and_rejects_files_in_its_place() {
+        let root = TempRoot::create();
+        let store = root.0.join("nested").join("store");
+        drop(InstanceDir::open(&store).unwrap());
+        assert!(store.join("run").is_dir());
+        InstanceDir::open(&store).unwrap();
+
+        let file_root = root.0.join("file-root");
+        fs::write(&file_root, b"").unwrap();
+        assert!(matches!(
+            InstanceDir::open(&file_root),
+            Err(InstanceError::UnsafePath)
+        ));
+
+        let file_run = root.0.join("file-run");
+        fs::create_dir(&file_run).unwrap();
+        fs::write(file_run.join("run"), b"").unwrap();
+        assert!(matches!(
+            InstanceDir::open(&file_run),
+            Err(InstanceError::UnsafePath)
+        ));
+    }
+
     // Catches recording a process that cannot be re-identified: a dead pid
     // or an empty identity must never become a file.
     #[test]
@@ -1034,6 +1163,35 @@ mod tests {
             dir.register("img", u32::MAX - 1, OsStr::new("sleep"), &payload_dir()),
             Err(InstanceError::UnverifiableProcess)
         ));
+        assert!(dir.list().unwrap().is_empty());
+    }
+
+    // Catches a payload limit that is off by one or missing: register takes an
+    // absolute path of up to 1024 bytes and refuses a longer one, a relative
+    // one, or one with a newline before it probes the process.
+    #[test]
+    fn register_limits_the_payload_to_an_absolute_path_of_1024_bytes() {
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let absolute = |len: usize| PathBuf::from(format!("/{}", "p".repeat(len - 1)));
+        let register =
+            |payload: &Path| dir.register("img", u32::MAX - 1, OsStr::new("sleep"), payload);
+
+        // 1024 byteのpathは検査を通り、その先で存在しないprocessに止められる。
+        assert!(matches!(
+            register(&absolute(1024)),
+            Err(InstanceError::UnverifiableProcess)
+        ));
+        for payload in [
+            absolute(1025),
+            PathBuf::from("relative/minicontainer-run-0"),
+            PathBuf::from("/tmp/minicontainer-run-0\nx"),
+        ] {
+            assert!(
+                matches!(register(&payload), Err(InstanceError::UnsafePath)),
+                "{payload:?}"
+            );
+        }
         assert!(dir.list().unwrap().is_empty());
     }
 
@@ -1106,6 +1264,7 @@ mod tests {
         let root = TempRoot::create();
         let dir = open_dir(&root);
         let mut sleeper = spawn_sleeper();
+        let before = now_secs();
         let handle = dir
             .register(
                 "hello",
@@ -1114,6 +1273,7 @@ mod tests {
                 &payload_dir(),
             )
             .unwrap();
+        let after = now_secs();
 
         let rows = dir.list().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1123,6 +1283,12 @@ mod tests {
                 assert_eq!(*status, InstanceStatus::Live);
                 assert_eq!(state.pid, sleeper.id());
                 assert_eq!(state.image, "hello");
+                // `ps`のAGE列は登録時のepoch秒から数える。
+                assert!(
+                    (before..=after).contains(&state.started),
+                    "started {} outside {before}..={after}",
+                    state.started
+                );
             }
             InstanceRow::Corrupt { id } => panic!("expected a live row, got corrupt {id}"),
         }
@@ -1251,8 +1417,11 @@ mod tests {
         .unwrap();
         fs::write(root.0.join("run").join("i-huge.state"), vec![b'x'; 2048]).unwrap();
         // 無関係なfileはinstanceでもcorruptでもなく、黙って無視する。
+        // 接頭辞か接尾辞の片方だけを持つ名前も無関係である。
         fs::write(root.0.join("run").join("README"), b"hi").unwrap();
         fs::write(root.0.join("run").join("not-state.txt"), b"hi").unwrap();
+        fs::write(root.0.join("run").join("other.state"), b"hi").unwrap();
+        fs::write(root.0.join("run").join("i-1.tmp"), b"hi").unwrap();
 
         let rows = dir.list().unwrap();
         assert_eq!(
@@ -1499,5 +1668,42 @@ mod tests {
 
         sleeper.kill().unwrap();
         sleeper.wait().unwrap();
+    }
+
+    // Catches opening the state lock through a planted symlink: the lock must
+    // refuse to follow it rather than create the file it points to.
+    #[test]
+    #[cfg(unix)]
+    fn state_changes_refuse_a_symlinked_lock_file() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let target = root.0.join("planted-lock");
+        symlink(&target, root.0.join("run").join(".state.lock")).unwrap();
+        let state = InstanceState {
+            pid: 1,
+            token: 2,
+            comm: "qemu".to_owned(),
+            image: "img".to_owned(),
+            started: 3,
+            payload: PathBuf::from("/tmp/run"),
+        };
+
+        assert!(matches!(
+            dir.remove_state("i-1", &state),
+            Err(InstanceError::Io(_))
+        ));
+        assert!(!target.exists(), "the lock must not create its target");
+    }
+
+    // Catches handing `kill` a pid that names a process group or every
+    // process: 0 and values that turn negative as pid_t are not one process.
+    #[test]
+    #[cfg(unix)]
+    fn only_a_single_live_pid_exists() {
+        assert!(super::process_exists(std::process::id()));
+        for pid in [0, u32::MAX, i32::MAX as u32 + 1] {
+            assert!(!super::process_exists(pid), "pid {pid}");
+        }
     }
 }

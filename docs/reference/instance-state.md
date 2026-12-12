@@ -33,9 +33,11 @@ payload=<payload一時directoryの絶対path>
 
 書き込みは一時fileへの完全な書き込みと`sync`ののちrenameで公開する。
 `ps`が部分書き込みのfileを読むことはない。
-parseはversion行とfieldの順序・必須性への厳密な一致だけを受理し、上限 (1 KiB) 超過、未知version、順序の入れ替わり、余分な行はすべてcorruptとして扱う。
+parseはversion行とfieldの順序・必須性への厳密な一致だけを受理し、上限超過、未知version、順序の入れ替わり、余分な行はすべてcorruptとして扱う。
+上限は各fieldが上限の長さを持つstateの大きさ (1,332 byte) であり、`register`が書けるstateはすべて収まる。
 version行のbumpと移行の扱いは[互換性と移行の方針](compatibility.md)に従う。
 `image`は行形式を壊す文字 (空白、`=`、改行) と128 byte超過を拒否する。
+`comm`は1〜64 byte、`payload`は1,024 byteまでの絶対pathに限る。
 `payload`は`stop`が残骸を消すための手掛かりであり、後述のpath制約を通ったものだけが削除対象になる。
 
 ## live / stale / corrupt
@@ -56,7 +58,7 @@ process開始時刻を取得できないplatformではpid再利用を識別で�
 通常終了・timeout・signal中断・失敗の全経路で、cleanupの最後に`unregister`がstate fileを消す。
 `unregister`は冪等であり、既に無いfileの削除は成功として扱う。
 登録と削除は`run/.state.lock`のadvisory lockで直列化し、削除前に記録全体が取得時の内容と一致することを確認する。PID再利用などで新しい記録へ置き換わった場合、古い`unregister`や`stop`の後始末はその記録を保持する。
-状態の読み取りは通常fileだけを最大1 KiBまで行い、FIFOなどの特殊fileは待機せずcorruptとして扱う。
+状態の読み取りは通常fileだけを上限 (1,332 byte) まで行い、FIFOなどの特殊fileは待機せずcorruptとして扱う。
 削除の失敗はcleanup errorへ合成され、主errorを隠さない。
 
 foregroundのrunでは通常fileは残らない。
