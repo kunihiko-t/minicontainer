@@ -5326,6 +5326,39 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    // Catches `start` adding a second `minictr: ` to the store error, and
+    // starting a supervisor or creating a record for a tag that does not exist.
+    #[test]
+    fn start_reports_a_missing_tag_like_run() {
+        let root = temp_remove_root("start-missing");
+        remove_fixture(&root);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = real_main(
+            [
+                OsString::from("start"),
+                OsString::from("--store"),
+                root.clone().into_os_string(),
+                OsString::from("--kernel"),
+                root.join("absent-kernel").into_os_string(),
+                OsString::from("absent"),
+            ],
+            &UnusedEnv,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(code, RUNTIME_EXIT);
+        assert!(stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&stderr),
+            "minictr: tag `absent` does not exist\n"
+        );
+        assert!(!root.join("results").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     // Catches reporting a missing tag as success or as a bare I/O error.
     #[test]
     fn image_remove_reports_a_missing_tag() {

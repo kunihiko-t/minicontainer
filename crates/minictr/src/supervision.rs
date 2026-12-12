@@ -181,10 +181,15 @@ fn canonical_instance(id: &str) -> bool {
 }
 
 pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    // storeの失敗は表示に`minictr: `を含むため、`run`と同じくそのまま書く。
+    let bundle = match RealStore.resolve(&args.store, &args.image) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            let _ = writeln!(stderr, "{error}");
+            return RUNTIME_EXIT;
+        }
+    };
     let result = (|| -> io::Result<()> {
-        let bundle = RealStore
-            .resolve(&args.store, &args.image)
-            .map_err(|e| invalid(&e.to_string()))?;
         validate_bundle(&bundle)?;
         install_signal_handlers();
         let deadline = Instant::now()
