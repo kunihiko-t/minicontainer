@@ -903,6 +903,295 @@ mod tests {
         fs::remove_dir_all(&bare).expect("cleanup");
     }
 
+    // Catches a CRC-32 or SHA-256 that only agrees with itself: the writer
+    // and the readback share these functions, so only the published check
+    // values prove that gzip and sha256sum accept what dist writes.
+    #[test]
+    fn checksums_match_their_published_check_values() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(
+            hex_digest(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    // Catches gzip framing that only its own reader accepts: RFC 1952 wants
+    // the fixed header, then RFC 1951 stored blocks (BFINAL, LEN, NLEN),
+    // then the CRC-32 and the length, both little-endian.
+    #[test]
+    fn gzip_writes_the_rfc_1952_framing_byte_for_byte() {
+        let mut expected = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0x03];
+        expected.extend_from_slice(&[0x01, 0x09, 0x00, 0xf6, 0xff]);
+        expected.extend_from_slice(b"123456789");
+        expected.extend_from_slice(&[0x26, 0x39, 0xf4, 0xcb, 0x09, 0, 0, 0]);
+
+        assert_eq!(gzip_stored(b"123456789"), expected);
+    }
+
+    // Catches gunzip checks that let a damaged stream through, panic on it,
+    // or blame the wrong field: each damaged copy of a valid stream must
+    // fail with the detail that names the part that broke.
+    #[test]
+    fn gunzip_names_the_part_of_a_damaged_stream_that_broke() {
+        let valid = gzip_stored(b"payload");
+        let damaged = |edit: fn(&mut Vec<u8>)| {
+            let mut bytes = valid.clone();
+            edit(&mut bytes);
+            bytes
+        };
+        let cases = [
+            (valid[..9].to_vec(), "truncated"),
+            // 18 byteは最小長の検査を通り、block headerも読めるため、payloadの途中で切れたと報告する。
+            (valid[..18].to_vec(), "truncated payload"),
+            (damaged(|bytes| bytes[1] = 0), "header"),
+            (damaged(|bytes| bytes[9] = 0xff), "header flags"),
+            (
+                damaged(|bytes| bytes[10] = 0x02),
+                "only stored blocks are supported",
+            ),
+            (damaged(|bytes| bytes[13] ^= 0xff), "block length"),
+            // 最終blockが、実在するpayloadより8 byte長いと主張する。
+            (
+                damaged(|bytes| {
+                    let len = 7u16 + 8;
+                    bytes[11..13].copy_from_slice(&len.to_le_bytes());
+                    bytes[13..15].copy_from_slice(&(!len).to_le_bytes());
+                }),
+                "truncated payload",
+            ),
+            (damaged(|bytes| bytes.push(0)), "trailing bytes"),
+            (
+                damaged(|bytes| {
+                    let crc = bytes.len() - 8;
+                    bytes[crc] ^= 1;
+                }),
+                "trailer",
+            ),
+        ];
+
+        for (bytes, detail) in cases {
+            assert_eq!(
+                gunzip_stored(&bytes),
+                Err(DistError::VerifyFailed {
+                    message: format!("gzip framing is corrupt: {detail}"),
+                }),
+                "{detail}"
+            );
+        }
+    }
+
+    // Catches tar framing checks that accept a broken archive or panic on
+    // it: the archive must be whole 512-byte blocks with room for the end
+    // marker, every entry must fit, and the zero blocks end the archive.
+    #[test]
+    fn tar_parser_accepts_only_whole_framed_archives() {
+        let mut entry = Vec::new();
+        append_file(&mut entry, "top/a", DATA_MODE, b"hello").expect("file");
+        let with_tail = |tail: &[u8]| [entry.as_slice(), tail].concat();
+        let mut too_long = entry.clone();
+        write_octal(&mut too_long[124..136], 5000).expect("size");
+        let corrupt = |detail: &str| {
+            Err(DistError::VerifyFailed {
+                message: format!("tar framing is corrupt: {detail}"),
+            })
+        };
+
+        // end markerだけの空archiveは正しい。
+        assert_eq!(parse_tar(&[0; 1024]), Ok(Vec::new()));
+        // 残りがすべてzeroなら、1つのzero blockでも終端とみなす。
+        assert_eq!(
+            parse_tar(&with_tail(&[0; 512])),
+            Ok(vec![("top/a".to_owned(), b"hello".to_vec())])
+        );
+        assert_eq!(parse_tar(&[0; 512]), corrupt("size"));
+        assert_eq!(parse_tar(&with_tail(&[0; 100])), corrupt("size"));
+        // end markerのないarchiveは、次のheaderを読む前に止まる。
+        assert_eq!(parse_tar(&entry), corrupt("truncated header"));
+        assert_eq!(parse_tar(&too_long), corrupt("truncated entry"));
+    }
+
+    // Catches the ustar name limit off by one or the ASCII rule skipped: a
+    // name of exactly 100 bytes fills the field and round-trips, while a
+    // longer or non-ASCII name is refused instead of corrupting the header.
+    #[test]
+    fn tar_names_fill_the_100_byte_field_and_nothing_more() {
+        let name = "n".repeat(100);
+        let mut tar = Vec::new();
+        append_file(&mut tar, &name, DATA_MODE, b"x").expect("a 100-byte name fits");
+        tar.extend_from_slice(&[0; 1024]);
+        assert_eq!(parse_tar(&tar), Ok(vec![(name, b"x".to_vec())]));
+
+        for bad in ["n".repeat(101), "é".to_owned()] {
+            assert_eq!(
+                tar_header(&bad, DATA_MODE, 0, b'0'),
+                Err(DistError::VerifyFailed {
+                    message: format!("archive entry name is not representable: {bad}"),
+                })
+            );
+        }
+    }
+
+    // Catches the octal width check off by one: a value with as many digits
+    // as the field minus its NUL fits, and one digit more is refused
+    // instead of spilling into the neighbouring field.
+    #[test]
+    fn octal_fields_take_the_widest_value_and_refuse_one_digit_more() {
+        let mut field = [0u8; 8];
+
+        assert_eq!(write_octal(&mut field, 0o7777777), Ok(()));
+        assert_eq!(&field, b"7777777\0");
+        assert_eq!(
+            write_octal(&mut field, 0o10000000),
+            Err(DistError::VerifyFailed {
+                message: "archive value is too large: 2097152".to_owned(),
+            })
+        );
+    }
+
+    // Catches a dist error message that loses its role, path, or cause: the
+    // command prints these to whoever cuts the release.
+    #[test]
+    fn dist_errors_name_the_role_path_and_cause() {
+        let path = PathBuf::from("in/minictr");
+        let cases = [
+            (
+                DistError::MissingInput {
+                    role: "minictr",
+                    path: path.clone(),
+                },
+                "dist input minictr not found: in/minictr",
+            ),
+            (
+                DistError::NotRegularFile {
+                    role: "kernel",
+                    path: path.clone(),
+                },
+                "dist input kernel is not a regular file: in/minictr",
+            ),
+            (
+                DistError::ReadInput {
+                    role: "license",
+                    path: path.clone(),
+                    message: "denied".to_owned(),
+                },
+                "dist input license cannot be read (in/minictr): denied",
+            ),
+            (
+                DistError::InvalidToken {
+                    role: "version",
+                    token: "../x".to_owned(),
+                },
+                "dist version is invalid: ../x",
+            ),
+            (
+                DistError::CreateOutput {
+                    path: path.clone(),
+                    message: "denied".to_owned(),
+                },
+                "dist output directory cannot be created (in/minictr): denied",
+            ),
+            (
+                DistError::WriteFile {
+                    path,
+                    message: "full".to_owned(),
+                },
+                "dist file cannot be written (in/minictr): full",
+            ),
+            (
+                DistError::VerifyFailed {
+                    message: "bad".to_owned(),
+                },
+                "dist archive verification failed: bad",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    // Catches every metadata failure being reported as a missing input: only
+    // NotFound means missing, and any other failure (here a path through a
+    // regular file) must keep its operating-system cause.
+    #[cfg(unix)]
+    #[test]
+    fn read_input_keeps_the_cause_of_failures_other_than_not_found() {
+        let workspace = fixture_workspace();
+        fs::create_dir_all(&workspace).expect("workspace");
+        let file = workspace.join("file");
+        fs::write(&file, b"x").expect("file");
+        let through_file = file.join("child");
+
+        match read_input(&through_file, "kernel") {
+            Err(DistError::ReadInput {
+                role: "kernel",
+                path,
+                message,
+            }) => {
+                assert_eq!(path, through_file);
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected ReadInput, got {other:?}"),
+        }
+        fs::remove_dir_all(&workspace).expect("cleanup");
+    }
+
+    // Catches a readback that accepts an archive it did not check: a good
+    // archive reports its eight entries, and an archive whose entries,
+    // payloads, MANIFEST.txt, or SHA256SUMS differ from the plan must fail.
+    #[test]
+    fn verify_archive_counts_good_entries_and_rejects_tampered_archives() {
+        let workspace = fixture_workspace();
+        fs::create_dir_all(&workspace).expect("workspace");
+        let top = "minicontainer-0.1.0-t";
+        let payloads = |minictr: &[u8]| {
+            staged_payloads(
+                minictr.to_vec(),
+                b"k".to_vec(),
+                b"mit".to_vec(),
+                b"apache".to_vec(),
+            )
+        };
+        let staged = payloads(b"m");
+        let manifest = render_manifest("0.1.0", "t", &staged);
+        let sums = render_sums(&staged, &hex_digest(manifest.as_bytes()));
+        let archive = |name: &str, staged: &[StagedFile], sums: &[u8]| {
+            let tar = write_tar(top, staged, manifest.as_bytes(), sums).expect("tar");
+            let path = workspace.join(name);
+            fs::write(&path, gzip_stored(&tar)).expect("archive");
+            path
+        };
+        let failed = |message: &str| {
+            Err(DistError::VerifyFailed {
+                message: message.to_owned(),
+            })
+        };
+
+        let good = archive("good.tar.gz", &staged, sums.as_bytes());
+        assert_eq!(verify_archive(&good, top, "0.1.0", "t"), Ok(8));
+        assert!(matches!(
+            verify_archive(&good, "minicontainer-0.2.0-t", "0.2.0", "t"),
+            Err(DistError::VerifyFailed { message }) if message.starts_with("archive entries differ: ")
+        ));
+        assert_eq!(
+            verify_archive(&good, top, "0.1.0", "other"),
+            failed("MANIFEST.txt does not match the archived payloads")
+        );
+        // MANIFEST.txtを作った後にpayloadだけが差し替わったarchive
+        let swapped = archive("swapped.tar.gz", &payloads(b"evil"), sums.as_bytes());
+        assert_eq!(
+            verify_archive(&swapped, top, "0.1.0", "t"),
+            failed("MANIFEST.txt does not match the archived payloads")
+        );
+        let bad_sums = archive("sums.tar.gz", &staged, b"0  minictr\n");
+        assert_eq!(
+            verify_archive(&bad_sums, top, "0.1.0", "t"),
+            failed("SHA256SUMS does not match the archived payloads")
+        );
+        fs::remove_dir_all(&workspace).expect("cleanup");
+    }
+
     fn args_clone(args: &DistArgs) -> DistArgs {
         DistArgs {
             version: args.version.clone(),

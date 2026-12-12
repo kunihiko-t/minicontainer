@@ -125,3 +125,45 @@ fn operational_failure_prints_the_diagnostic_to_stderr_and_exits_1() {
          fixture cargo failure\n"
     );
 }
+
+// Catches `setup` and `check-host` exiting 0 without doing their work: with
+// nothing on PATH, setup must name the missing rustc and its fix, and the
+// gate must stop at its first Cargo phase saying Cargo is not installed.
+#[cfg(unix)]
+#[test]
+fn commands_without_their_tools_on_path_name_what_is_missing_and_exit_1() {
+    use std::{
+        fs,
+        process::{self, Command},
+    };
+
+    let empty =
+        std::env::temp_dir().join(format!("minicontainer-xtask-empty-path-{}", process::id()));
+    fs::create_dir_all(&empty).expect("must create an empty PATH directory");
+    let run = |command: &str| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg(command)
+            .env("PATH", &empty)
+            .output()
+            .expect("xtask process starts")
+    };
+    let setup = run("setup");
+    let check_host = run("check-host");
+    fs::remove_dir_all(&empty).expect("must remove the empty PATH directory");
+
+    assert_eq!(setup.status.code(), Some(1));
+    assert!(setup.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(setup.stderr).expect("diagnostic is UTF-8"),
+        "rustc is not installed. Correct it with: rustup toolchain install 1.98.0\n"
+    );
+
+    assert_eq!(check_host.status.code(), Some(1));
+    let stdout = String::from_utf8(check_host.stdout).expect("progress output is UTF-8");
+    assert!(stdout.starts_with("[1/19] cargo fmt --all -- --check\n"));
+    assert!(stdout.contains("summary: FAILED at phase 1/19; 0 passed, 1 failed"));
+    assert_eq!(
+        String::from_utf8(check_host.stderr).expect("diagnostic is UTF-8"),
+        "could not start cargo fmt --all -- --check: cargo is not installed\n"
+    );
+}
