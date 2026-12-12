@@ -619,17 +619,9 @@ impl FuzzRng {
 }
 
 /// 値を書き込む変異の候補。0と1、1 byteと2 byteの最大値、control frameの
-/// payload上限（64 KiB）の前後、u32の最大値を置く。
-const INTERESTING_VALUES: [u32; 8] = [
-    0,
-    1,
-    0xFF,
-    0xFFFF,
-    64 * 1024 - 1,
-    64 * 1024,
-    64 * 1024 + 1,
-    u32::MAX,
-];
+/// payload上限（64 KiB）とその次、u32の最大値を置く。2 byteの最大値0xFFFFは
+/// 上限の1つ手前を兼ねるので、一度だけ置く。
+const INTERESTING_VALUES: [u32; 7] = [0, 1, 0xFF, 0xFFFF, 64 * 1024, 64 * 1024 + 1, u32::MAX];
 
 /// seedを変異させて一つの入力を作る。結果は`max_bytes`以下である。
 fn mutate(rng: &mut FuzzRng, seed: &[u8], max_bytes: usize) -> Vec<u8> {
@@ -1894,6 +1886,17 @@ mod tests {
         ] {
             assert!(INTERESTING_VALUES.contains(&value), "{value}");
         }
+    }
+
+    // Catches a value listed twice, which wastes a slot and doubles how often
+    // the value is drawn: each candidate appears once.
+    #[test]
+    fn interesting_values_are_distinct() {
+        let mut values = INTERESTING_VALUES.to_vec();
+        values.sort_unstable();
+        values.dedup();
+
+        assert_eq!(values.len(), INTERESTING_VALUES.len());
     }
 
     /// testごとに一意な一時directory。Dropで後片付けする。
