@@ -24,7 +24,8 @@ INSTANCE列は現boot・登録state・process開始token/commが起動時と一�
 manifest v2のbundleでは、foreground実行と同じくABI minor 2以上のREADYと、全初期PIDの`ProcExit`を要求する。
 minorが足りないguestはREADY前の失敗として扱い、`start`は記録IDをstdoutへ出さずに125で終わる。
 記録のCODEはforeground実行の終了codeと同じく、PID順で最初の非zero codeであり、全結果がzeroなら0になる。
-PID別の結果は記録に保存するが、`status`は表示しない。
+`status`はexitedのv2記録について、PID別の結果を`minictr: process pid=N code=C`の行でPID順にstderrへ出す。
+この診断文言はforeground実行と同じく安定した公開契約ではなく、stdoutの一行は変わらない。
 保存logは全taskの共有stdout/stderrであり、`logs`はtask別に分けない。
 
 通常queryはrunning/exitedなら0、failed/unknownや読取失敗なら125で終了する。`--wait` は最大 `--timeout-ms`（省略時2秒）だけ結果を待ち、exitedならguest code（0〜255）を返す。表現できないguest codeは表示値を保ち125を返す。待機期限切れ・SIGINT/SIGTERMはqueryだけを中断し125を返し、実行は継続する。IDや引数の構文不正は2。

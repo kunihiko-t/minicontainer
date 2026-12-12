@@ -94,6 +94,7 @@ minictr: process pid=1 code=42
 
 CLI全体の終了codeは、PID順で最初の非zero codeである。ここではPID 0の70になる。
 `run --detach`と`start`でも起動できる。detached実行はPID別の結果を集約しない。
+`start`の記録では、`minictr status`が同じ形のPID別の結果をstderrへ出す。
 より詳しい契約は[複数task実行](../../docs/reference/multi-task.md)を参照する。
 
 ## 回収と既存v1経路

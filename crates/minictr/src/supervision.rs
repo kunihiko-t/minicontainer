@@ -379,6 +379,12 @@ pub fn status(
                 | RecordedObservation::Finished(RecordedExit::HostFailure { .. }) => RUNTIME_EXIT,
             };
             if !wait || state != "running" {
+                if let RecordedObservation::Finished(RecordedExit::Guest {
+                    process_exits, ..
+                }) = &observation
+                {
+                    write_process_exits(stderr, process_exits);
+                }
                 writeln!(stdout, "{state}\t{code}\t{instance}")?;
                 return Ok(exit);
             }
@@ -399,6 +405,19 @@ pub fn status(
             RUNTIME_EXIT
         }
     }
+}
+
+/// v2の記録が保存したPID別の結果を、foreground実行と同じ診断行でPID順に書く。
+///
+/// v1の記録はPID別の結果を持たないため何も書かない。診断は補助情報であり、
+/// stderrへ書けなくても`status`の結果と終了codeは変えない。
+fn write_process_exits(stderr: &mut dyn Write, process_exits: &[(u32, u32)]) {
+    for (pid, code) in process_exits {
+        if writeln!(stderr, "minictr: process pid={pid} code={code}").is_err() {
+            return;
+        }
+    }
+    let _ = stderr.flush();
 }
 
 /// 記録の`STATE`列と`CODE`列。`status`と`record list`が同じ判定を使う。
@@ -1034,6 +1053,38 @@ mod tests {
         let (code, out, err) = stop_record("r-1-2-3");
         assert_eq!((code, out.as_slice()), (RUNTIME_EXIT, &b""[..]));
         assert!(err.starts_with("minictr: "), "{err}");
+    }
+
+    // Production break caught: `status` hiding which task failed in a v2
+    // record, or printing results for v1 records that have none.
+    #[test]
+    fn process_exits_are_written_in_pid_order_like_a_foreground_run() {
+        let mut err = Vec::new();
+        write_process_exits(&mut err, &[(0, 70), (1, 0), (5, 42)]);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "minictr: process pid=0 code=70\nminictr: process pid=1 code=0\nminictr: process pid=5 code=42\n"
+        );
+
+        let mut err = Vec::new();
+        write_process_exits(&mut err, &[]);
+        assert!(err.is_empty());
+    }
+
+    // Catches a write failure on stderr panicking `status` instead of
+    // leaving its result line and exit code alone.
+    #[test]
+    fn process_exits_ignore_a_failing_stderr() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+        }
+        write_process_exits(&mut Closed, &[(0, 1), (1, 2)]);
     }
 
     #[test]
