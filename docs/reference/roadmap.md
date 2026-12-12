@@ -38,6 +38,24 @@ stdout、stderr、diagnosticsの合計蓄積量に1 MiBの上限を設け、超�
 上限は表示済みbyteも含めた合計であり、超過時は`RunOutcome`を返さない。
 E2Eの出力上限経路では、連打guestによる125終了、診断の一致、転送量の上限内、QEMU回収、一時directory cleanupを確認する。
 
+### 実行制御、複数task、監視起動
+
+v1.0.0までに、出力の逐次表示、stdinの転送、SIGINTとSIGTERMの転送と回収、QEMUのmemory量とvCPU数の指定、`ps`、`run --detach`と`stop`を加えた（下記のv0.4.0 Runtime Control）。
+v1.1.0では、`image build-multi`が作る1〜4 imageのmanifest v2 bundleと、そのforeground実行を加えた。
+標準kernelは、あるtaskの不正命令や未写像へのstoreをそのtaskだけの終了code 70として回収し、他のtaskを続ける。
+CLIはPID順で最初の非zero codeを終了codeにする。
+v1.2.0では、v1 bundleの監視起動（`start`）と、保存結果への再接続（`status`）を加えた。
+
+v1.2.0の後、mainには次の操作を加えた。これらはまだreleaseに含まれない。
+
+- 保存logの表示（`logs`）と、実行中の記録への追従（`logs --follow`）
+- 監視記録の一覧と削除（`record list`、`record remove`、`record prune`）
+- 記録IDを渡した監視起動の停止（`stop r-...`）
+- manifest v2 bundleの監視起動とdetached実行、`status`によるv2記録のPID別結果の表示
+- imageへ別のtagを付ける`image tag`
+
+複数taskの規則は[複数taskの実行](multi-task.md)を、監視起動の規則は[監視起動と結果への再接続](supervised-v1.md)を、CLIの手順は[第9章](../guide/09-minictr-run.md)を参照する。
+
 ### 配布
 
 `v*`タグのpushでmacOS arm64用とLinux x86_64用の配布アーカイブを構築し、tagのGitHub Releaseへ添付する。
