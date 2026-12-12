@@ -54,7 +54,7 @@ layout/
   blobs/sha256/<MiniBundle layerのdigest>
 ```
 
-`oci-layout`のbytesは次の33 bytesで固定である。
+`oci-layout`のbytesは次の30 bytesで固定である。
 
 ```json
 {"imageLayoutVersion":"1.0.0"}
@@ -118,13 +118,14 @@ manifestはconfig記述を一つ、layer記述を一つだけ持つ。
 {"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.minicontainer.image.config.v1+json","size":197,"digest":"sha256:3f19ea537fd3b4cdee56a34be0d9c7f90b1472d3e12c0e7aff3a505f7dfac98e"},"layers":[{"mediaType":"application/vnd.minicontainer.bundle.v1+mcb","size":136,"digest":"sha256:6c710671215c4929fa600956d236ae82df1f3a9f05f0b125c3fb0feed9096136"}]}
 ```
 
-indexはmanifest記述を一つだけ持ち、`platform`を必須とする。
+indexはmanifest記述を一つだけ持つ。
+exportは`platform`を必ず付けるが、importはその不在も受け入れる。
 
 ```json
 {"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","size":411,"digest":"sha256:f095c9356a85036bc3e4a08e562e6826321aedd3569aaa15e076a9639170995b","platform":{"architecture":"riscv64","os":"minios"}}]}
 ```
 
-例の値は[name `hello`、引数なし、16 byteの固定ELF](#golden-fixture案)から計算した。
+例の値は[name `hello`、引数なし、16 byteの固定ELFをGuest ABI v1.0で作ったbundle](#golden-fixture案)から計算した。
 configは197 bytesでdigest `3f19ea537fd3b4cdee56a34be0d9c7f90b1472d3e12c0e7aff3a505f7dfac98e`、manifestは411 bytesでdigest `f095c9356a85036bc3e4a08e562e6826321aedd3569aaa15e076a9639170995b`、indexは292 bytesでdigest `29dd36cc92562f77bb648ee0ad74d4fe3cde3330f723fadd0f514c15309ceb54`である。
 
 ## Digestの領域
@@ -191,6 +192,12 @@ HTTP診断にsecretを含めない。
 - name `hello`、argsなし、ELFは`0x00`から`0x0f`の16 bytes。
 - このELFは合成であり、実行できるguestではない。digest計算の例示だけに使う。
 
+この文書の例は、この入力からGuest ABI v1.0の`minictr image build`が作ったbundleで計算した。
+headerのoffset 10にあるABI minorは`0`である。
+このbundleは`tests/fixtures/compat/minibundle-abi-v1.0.mcb`としてcheck inしてある。
+そのexportをORASとSkopeoで複写したlayoutは`tests/fixtures/oci-interop/`にある。
+現在の`minictr image build`はpinしたABIのminorをheaderへ書くため、同じ入力でもbundle digestと各blob digestは例と異なる。
+
 bundleは136 bytes（header 96、manifest 21、padding 3、ELF 16）になる。
 manifest bytesは`version=1\nname=hello\n`である。
 bundle hexは次の通りである。
@@ -203,15 +210,15 @@ bundle hexは次の通りである。
 
 ```text
 layout/
-  oci-layout                                            33 bytes（固定）
+  oci-layout                                            30 bytes（固定）
   index.json                                            292 bytes、sha256:29dd36cc92562f77bb648ee0ad74d4fe3cde3330f723fadd0f514c15309ceb54
   blobs/sha256/f095c9356a85036bc3e4a08e562e6826321aedd3569aaa15e076a9639170995b  411 bytes（manifest）
   blobs/sha256/3f19ea537fd3b4cdee56a34be0d9c7f90b1472d3e12c0e7aff3a505f7dfac98e  197 bytes（config）
   blobs/sha256/6c710671215c4929fa600956d236ae82df1f3a9f05f0b125c3fb0feed9096136  136 bytes（MiniBundle layer）
 ```
 
-bundle hexと各digestは`minictr image build`の実出力から計算した。
-#16はこの入力からbyte一致のlayoutをassertし、#17はこのlayoutからbyte一致のbundleを復元する。
+oci crateのtestは、このbundleをexportして、この文書の例にあるJSON、digest、size、bundle hexと照合する。
+同じtestは、そのlayoutをimportするとbyte一致のbundleに戻ることと、各blobが`tests/fixtures/oci-interop/`のblobとbyte一致することも確かめる。
 
 ## 版の変更方針
 

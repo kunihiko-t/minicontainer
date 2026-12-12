@@ -13,7 +13,8 @@ differences are detected. No network access is needed to use them.
 - `SHA256SUMS`: checksums of every fixture file. CI verifies them with
   `sha256sum -c` before use.
 
-Both layouts carry the same blobs as the golden export: config
+Both layouts carry the same blobs as the golden export of the Guest ABI
+v1.0 bundle (`../compat/minibundle-abi-v1.0.mcb`): config
 `3f19ea53…ac98e` (197 bytes), manifest `f095c935…0995b` (411 bytes), and
 the MiniBundle layer `6c710671…96136` (136 bytes). Importing either
 layout must restore bundle digest
@@ -39,7 +40,12 @@ Regenerate only when the v1 mapping changes (new media types or new
 mandatory fields). Keep the fixture input identical (name `hello`, no
 arguments, ELF bytes `0x00` through `0x0f`):
 
-1. Build `minictr` and reproduce the provenance commands above.
+1. Build `minictr` and reproduce the provenance commands above, but
+   replace `image build` with
+   `minictr image import --store /tmp/store hello tests/fixtures/compat/minibundle-abi-v1.0.mcb`
+   (run from the repository root).
+   A current `image build` writes the pinned ABI minor into the bundle
+   header, so every digest would differ from the ones listed here.
 2. Confirm both layouts import to the same bundle digest.
 3. Refresh checksums: `(cd tests/fixtures/oci-interop && find oras-copy skopeo-copy -type f | sort | xargs sha256sum > SHA256SUMS)`.
 4. Record the new tool versions in this README and in the
