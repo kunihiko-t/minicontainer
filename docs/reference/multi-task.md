@@ -36,9 +36,10 @@ detached実行は`Ready`を確かめた時点で`i-<pid>`を返し、以後のUA
 
 `start`の監視役はforeground実行と同じくUARTを最後まで読み、全初期PIDの`ProcExit`を必須とする。
 記録のCODEはPID順で最初の非zero codeであり、`status --wait`はこの値を返す。
+`status`はPID別の結果も、foreground実行と同じ診断行でstderrへPID順に出す。
 保存logは全taskの共有stdout/stderrであり、`logs`はtask別に分けない。
 
-通常の`cargo xtask check`は、リリースkernelで2つのhello taskを持つbundleを`start`し、`status --wait`の42と2 task分の保存logを確かめる。
+通常の`cargo xtask check`は、リリースkernelで2つのhello taskを持つbundleを`start`し、`status --wait`の42とPID別の結果、2 task分の保存logを確かめる。
 同じbundleを`run --detach`で起動し、stale行を`stop`で回収できることも確かめる。
 
 ## 選択したMiniOSでの検証

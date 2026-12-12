@@ -727,7 +727,7 @@ fn run_revision_e2e(
 
     run_supervised_startup_failures(&minictr)?;
     run_supervised_multi(&minictr, &kernel)?;
-    log("e2e: manifest v2の監視起動・status --waitの終了code 42・2 task分の保存log成功");
+    log("e2e: manifest v2の監視起動・status --waitの終了code 42とPID別結果・2 task分の保存log成功");
     run_supervised_cli(&minictr, &kernel, workspace)?;
     log(
         "e2e: 監視CLIの再接続・保存logの表示・記録の一覧と削除・短命guest・timeout・記録IDでのstop・signal・監視役喪失と手動回収成功",
@@ -815,7 +815,8 @@ fn run_supervised_startup_failures(minictr: &Path) -> Result<(), E2EError> {
 
 /// manifest v2のbundleを`start`で監視起動し、別processの`status --wait`と
 /// `logs`で保存結果を読む。2つのtaskはともに42で終わるため、PID順で最初の
-/// 非zero codeである42が記録の終了codeになる。
+/// 非zero codeである42が記録の終了codeになり、`status`はPID別の結果を
+/// stderrへ出す。
 fn run_supervised_multi(minictr: &Path, kernel: &Path) -> Result<(), E2EError> {
     let problem = |message: String| E2EError::Store(format!("supervised multi: {message}"));
     let before = qemu_pids()?;
@@ -870,8 +871,10 @@ fn run_supervised_multi(minictr: &Path, kernel: &Path) -> Result<(), E2EError> {
             &[],
             COMMAND_TIMEOUT,
         )?;
+        // PID別の結果はforeground実行と同じ診断行でstderrへ出る。
         if status.status.code() != Some(E2E_EXIT_CODE)
             || !status.stdout.starts_with(b"exited\t42\t")
+            || status.stderr != b"minictr: process pid=0 code=42\nminictr: process pid=1 code=42\n"
         {
             return Err(problem(format!("v2の保存結果が不正: {status:?}")));
         }
@@ -1162,8 +1165,10 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
             } else {
                 b"failed\t125\t".as_slice()
             };
+            // v1の記録はPID別の結果を持たないため、stderrには何も出ない。
             if result.status.code() != Some(if guest_success { 42 } else { 125 })
                 || !result.stdout.starts_with(expected)
+                || !result.stderr.is_empty()
             {
                 return Err(problem(format!("{case}: 保存結果が不正: {result:?}")));
             }
