@@ -314,7 +314,7 @@ parserのfuzzは`cargo xtask fuzz --target <bundle|uart|oci>`で実行し、find
 
 | 目的 | 文書 |
 | --- | --- |
-| 段階的に学ぶ | [ガイド索引](docs/guide/README.md)（全12章） |
+| 段階的に学ぶ | [ガイド索引](docs/guide/README.md)（全13章） |
 | 設計の全体像 | [アーキテクチャ](docs/design/architecture.md) |
 | 公開契約と検証根拠 | [公開契約の監査表](docs/reference/public-contract.md) |
 | 変更時の解釈基準 | [互換性と移行の方針](docs/reference/compatibility.md) |
@@ -330,4 +330,4 @@ MiniContainerはMIT LicenseまたはApache License 2.0の条件で利用でき�
 詳細は[LICENSE-MIT](LICENSE-MIT)と[LICENSE-APACHE](LICENSE-APACHE)を参照する。
 SPDX表記は`MIT OR Apache-2.0`である。
 
-監視起動は `minictr start`、保存結果の再接続は `minictr status [--wait]`、保存した出力の表示と追従は `minictr logs [--follow] [--tail N]`、実行の停止は記録IDを渡した `minictr stop`、保存記録の一覧と削除は `minictr record list`、`minictr record remove`、`minictr record prune` を使う。契約と停止・復旧手順は [監視起動](docs/reference/supervised-v1.md) を参照する。
+監視起動は `minictr start`、保存結果の再接続は `minictr status [--wait]`、保存した出力の表示と追従は `minictr logs [--follow] [--tail N]`、実行の停止は記録IDを渡した `minictr stop`、保存記録の一覧と削除は `minictr record list`、`minictr record remove`、`minictr record prune` を使う。契約と停止・復旧手順は [監視起動](docs/reference/supervised-v1.md) を、起動から削除までを順に試す手順は [ガイド第13章](docs/guide/13-supervised-start.md) を参照する。

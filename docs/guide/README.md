@@ -4,7 +4,7 @@
 
 ## 章の一覧
 
-第1章から第11章は現在の実装を説明し、第12章はOCI対応の形式資料である。
+第1章から第11章と第13章は現在の実装を説明し、第12章はOCI対応の形式資料である。
 まず実行結果を確認したい場合は、[クイックスタート](../../README.md#クイックスタート)から始める。
 
 1. **[コンテナ、仮想マシン、microVMの違い](01-container-vm-microvm.md)**：ホストとゲストの責務を分け、MiniContainerが採用する仮想マシン境界を説明できるようにする。
@@ -19,9 +19,11 @@
 10. **[失敗、timeout、診断log](10-failure-diagnostics.md)**：host error、guest failure、protocol破損を区別して調査できるようにする。
 11. **[テストハーネスと公開gate](11-test-harness-gate.md)**：書式、文書、Clippy、単体試験、buildを同じcommandから順に検証できるようにする。
 12. **[OCI Image Specificationへ進む](12-oci-image-spec.md)**：MiniBundleとOCI Image Layoutの対応を理解し、export、import、registry pullの拡張順を計画できるようにする。
+13. **[監視起動と保存記録](13-supervised-start.md)**：`minictr start`で起動したguestの結果と出力へ別のterminalから再接続し、実行の停止と記録の削除まで扱えるようにする。
 
 第5章から第9章までがQEMUとguest実行の経路に対応する。
-第1章から第11章までの本文が現在のコードに対応し、第12章は[対応文書](../reference/minibundle-oci-mapping.md)と共に次の拡張の形式を定める。
+第13章は第9章のCLIを、監視役による起動と保存結果へ広げる。
+第1章から第11章と第13章の本文が現在のコードに対応し、第12章は[対応文書](../reference/minibundle-oci-mapping.md)と共に次の拡張の形式を定める。
 
 ## 実装を読むときの入口
 
@@ -31,6 +33,7 @@
 | UARTフレームの復元 | [protocol](../../crates/protocol/src/lib.rs) | 第7章 |
 | QEMU起動と実行後の後始末 | [runtime](../../crates/runtime/src/lib.rs) | 第5〜8章、第10章 |
 | コマンドラインと終了コード | [minictr](../../crates/minictr/src/main.rs) | 第9章、第10章 |
+| 監視起動と保存記録 | [supervision](../../crates/minictr/src/supervision.rs)、[recording](../../crates/runtime/src/recording.rs) | 第13章 |
 | 環境診断と検証 | [xtask](../../xtask/src/lib.rs) | 第2章、第11章 |
 
 ## 設計資料
