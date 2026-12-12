@@ -675,20 +675,15 @@ fn valid_reference_suffix(characters: &[char], mut cursor: usize) -> bool {
         .all(|character| character.is_whitespace())
 }
 
+/// Returns the normalized labels of the reference links in one visible line.
+///
+/// `visible_markdown_lines` has already blanked every code span of the
+/// paragraph, so a backtick still in `line` is literal text.
 fn reference_labels(line: &str) -> Vec<String> {
     let characters: Vec<char> = line.chars().collect();
     let mut labels = Vec::new();
     let mut cursor = 0;
     while cursor < characters.len() {
-        if characters[cursor] == '`' && !is_escaped(&characters, cursor) {
-            let length = backtick_run_length(&characters, cursor);
-            if let Some(end) = inline_code_end(&characters, cursor + length, length) {
-                cursor = end;
-                continue;
-            }
-            cursor += length;
-            continue;
-        }
         if characters[cursor] != '[' || is_escaped(&characters, cursor) {
             cursor += 1;
             continue;
@@ -775,20 +770,13 @@ fn normalize_reference_label(label: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+/// Returns the destinations of the inline links in one visible line, whose
+/// code spans are already blanked as for `reference_labels`.
 fn inline_destinations(line: &str) -> Vec<String> {
     let characters: Vec<char> = line.chars().collect();
     let mut destinations = Vec::new();
     let mut cursor = 0;
     while cursor + 1 < characters.len() {
-        if characters[cursor] == '`' && !is_escaped(&characters, cursor) {
-            let length = backtick_run_length(&characters, cursor);
-            if let Some(end) = inline_code_end(&characters, cursor + length, length) {
-                cursor = end;
-                continue;
-            }
-            cursor += length;
-            continue;
-        }
         if characters[cursor] != ']'
             || characters[cursor + 1] != '('
             || is_escaped(&characters, cursor)
@@ -1988,6 +1976,30 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    // Catches a link hidden between an unmatched backtick and an escaped one
+    // whose run goes on to open a code span: as a closer that run is three
+    // backticks long, so CommonMark keeps the first backtick as text and the
+    // inline link or reference after it is still checked.
+    #[test]
+    fn an_escaped_backtick_before_a_code_span_does_not_hide_links() {
+        let temp = TestTree::new();
+        temp.write("README.md", "`[a](docs/missing.md)\\``` z ``\n");
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing.md"
+        );
+
+        let temp = TestTree::new();
+        temp.write(
+            "README.md",
+            "`[guide]\\``` z ``\n\n[guide]: docs/missing.md\n",
+        );
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:3: missing local link destination docs/missing.md"
+        );
     }
 
     // Catches the masking resuming inside a code span instead of after its
