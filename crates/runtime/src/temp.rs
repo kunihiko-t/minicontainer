@@ -172,7 +172,7 @@ mod tests {
     use crate::{CleanupFailure, RuntimeError};
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     // Catches losing cleanup diagnostics when payload creation fails and
     // removal also fails: both the write error and the removal failure stay
@@ -374,5 +374,29 @@ mod tests {
         drop(temp);
         std::fs::remove_dir(&stale).unwrap();
         std::fs::remove_dir(&parent).unwrap();
+    }
+
+    // Catches retrying a failure that is not a name collision: only
+    // AlreadyExists means another root holds the candidate name, so any other
+    // error is returned after the first candidate.
+    #[test]
+    fn unique_creation_returns_a_non_collision_error_at_once() {
+        let parent = std::env::temp_dir().join(format!(
+            "minicontainer-runtime-test-{}-missing-parent",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&parent);
+        let sequence = AtomicU64::new(0);
+
+        let result = PayloadTemp::create_unique_in(b"payload", &parent, 4242, &sequence);
+
+        assert!(
+            matches!(
+                &result,
+                Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+            ),
+            "a missing parent must fail with NotFound"
+        );
+        assert_eq!(sequence.load(Ordering::Relaxed), 1);
     }
 }

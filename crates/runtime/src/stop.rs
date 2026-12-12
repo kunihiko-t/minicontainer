@@ -208,9 +208,19 @@ enum WaitOutcome {
 }
 
 fn wait_for_exit(state: &InstanceState, budget: Duration) -> WaitOutcome {
+    wait_for_exit_with(state, budget, probe_identity)
+}
+
+/// `wait_for_exit`の本体。testは`probe`へ決まった結果の列を返す関数を
+/// 渡し、processを使わずに照合と期限を検査する。
+fn wait_for_exit_with(
+    state: &InstanceState,
+    budget: Duration,
+    mut probe: impl FnMut(u32) -> Probe,
+) -> WaitOutcome {
     let deadline = Instant::now() + budget;
     loop {
-        match probe_identity(state.pid) {
+        match probe(state.pid) {
             Probe::Gone => return WaitOutcome::Gone,
             Probe::Found(current)
                 if current.running
@@ -322,14 +332,19 @@ fn unsafe_path(reason: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{StopError, StopOutcome};
-    use crate::instance::{InstanceDir, InstanceState, STATE_SUFFIX};
+    use super::{StopError, StopOutcome, WaitOutcome, wait_for_exit_with};
+    use crate::CleanupFailure;
+    use crate::instance::{
+        InstanceDir, InstanceError, InstanceState, Probe, ProcessIdentity, STATE_SUFFIX,
+    };
     use std::{
-        env, fs,
+        env,
+        error::Error,
+        fs, io,
         path::PathBuf,
-        process::{Child, Command, Stdio},
+        process::{Child, Command, ExitStatus, Stdio},
         sync::atomic::{AtomicU64, Ordering},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     const HELPER_ENV: &str = "MINICONTAINER_INSTANCE_HELPER";
@@ -392,12 +407,14 @@ mod tests {
         env::current_exe().expect("the test binary path must exist")
     }
 
-    /// 自分のprocess groupを持つsleeper。`stop`のgroup signalが届く形を
-    /// 再現するため、本物のQEMUと同じく`process_group(0)`で起きる。
+    /// 自分のprocess groupを持つsleeperのcommand。`stop`のgroup signalが
+    /// 届く形を再現するため、本物のQEMUと同じく`process_group(0)`で起きる。
     #[cfg(unix)]
-    fn spawn_group_sleeper() -> Child {
+    fn group_sleeper_command() -> Command {
         use std::os::unix::process::CommandExt;
-        Command::new(env::current_exe().expect("the test binary path must exist"))
+        let mut command =
+            Command::new(env::current_exe().expect("the test binary path must exist"));
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -408,9 +425,95 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
+            .process_group(0);
+        command
+    }
+
+    #[cfg(unix)]
+    fn spawn_group_sleeper() -> Child {
+        group_sleeper_command()
             .spawn()
             .expect("the sleeper helper must spawn")
+    }
+
+    /// SIGTERMを無視するgroup sleeper。無視したsignalはexec後も無視された
+    /// まま残るため、helperの起動を待たずに最初からSIGTERMで止まらない。
+    #[cfg(unix)]
+    fn spawn_group_sleeper_ignoring_sigterm() -> Child {
+        use std::os::unix::process::CommandExt;
+        let mut command = group_sleeper_command();
+        // SAFETY: closureはfork後exec前のchildで動き、async-signal-safeな
+        // `signal`だけを呼ぶ。
+        unsafe {
+            command.pre_exec(|| {
+                if libc::signal(libc::SIGTERM, libc::SIG_IGN) == libc::SIG_ERR {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command.spawn().expect("the sleeper helper must spawn")
+    }
+
+    /// `child`の終了を`budget`まで待つ。期限までに終わらなければkillして
+    /// 回収し、`None`を返す。
+    #[cfg(unix)]
+    fn wait_until(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + budget;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait must work") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// どのplatformのpid上限 (Linuxは2^22、macOSは99999) も超えるpid。この
+    /// pidのprocessも、このidのprocess groupも存在しない。
+    const VANISHED_PID: u32 = i32::MAX as u32;
+
+    /// `payload`を回収対象に記録した、liveでないinstanceのstate fileを書き、
+    /// そのidを返す。pidは存在し得ないため、照合はprocessに触れずにstaleになる。
+    fn forge_stale_state(root: &TempRoot, payload: PathBuf) -> String {
+        let state = InstanceState {
+            pid: VANISHED_PID,
+            token: 1,
+            comm: "qemu".to_owned(),
+            image: "img".to_owned(),
+            started: 0,
+            payload,
+        };
+        let id = format!("i-{VANISHED_PID}");
+        fs::write(
+            root.0.join("run").join(format!("{id}{STATE_SUFFIX}")),
+            state.encode(),
+        )
+        .unwrap();
+        id
+    }
+
+    fn identity(running: bool, token: u64, comm: &str) -> ProcessIdentity {
+        ProcessIdentity {
+            running,
+            token,
+            comm: comm.to_owned(),
+        }
+    }
+
+    fn recorded_state() -> InstanceState {
+        InstanceState {
+            pid: 4242,
+            token: 7,
+            comm: "qemu".to_owned(),
+            image: "img".to_owned(),
+            started: 0,
+            payload: PathBuf::from("/tmp/minicontainer-run-recorded"),
+        }
     }
 
     // Catches a malformed id reaching the filesystem or a signal: anything
@@ -649,5 +752,320 @@ mod tests {
             dir.lookup(&id).unwrap().is_none(),
             "the state file is still removed after the refused payload cleanup"
         );
+    }
+
+    // Catches stop errors losing their wording: `minictr stop` prints these
+    // messages, so each one must name the instance and the cause.
+    #[test]
+    fn stop_errors_describe_the_instance_and_the_cause() {
+        let cases = [
+            (
+                StopError::InvalidId("x-1".to_owned()),
+                "invalid instance id: x-1",
+            ),
+            (
+                StopError::Unknown("i-7".to_owned()),
+                "instance i-7 is not registered",
+            ),
+            (
+                StopError::Corrupt("i-7".to_owned()),
+                "instance i-7 state is corrupt; refusing to touch the process",
+            ),
+            (
+                StopError::Signal(io::Error::other("denied")),
+                "could not signal the instance: denied",
+            ),
+            (
+                StopError::Survived {
+                    id: "i-7".to_owned(),
+                },
+                "instance i-7 did not die after SIGKILL; state left for retry",
+            ),
+            (
+                StopError::Cleanup {
+                    outcome: StopOutcome::Stopped,
+                    failures: vec![
+                        CleanupFailure::Payload(io::Error::other("busy")),
+                        CleanupFailure::Instance(InstanceError::UnsafePath),
+                    ],
+                },
+                "instance was stopped but cleanup failed: payload cleanup failed: busy: \
+                 instance cleanup failed: instance state path is unsafe",
+            ),
+            (
+                StopError::Cleanup {
+                    outcome: StopOutcome::AlreadyGone,
+                    failures: Vec::new(),
+                },
+                "instance was already gone but cleanup failed",
+            ),
+            (
+                StopError::Instance(InstanceError::UnsafePath),
+                "instance state failed: instance state path is unsafe",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    // Catches the error chain stopping at StopError: a caller walking
+    // `Error::source` must reach the signal error, the first cleanup failure
+    // or the state error, and nothing for errors without a cause.
+    #[test]
+    fn stop_errors_expose_their_cause_as_the_source() {
+        let source = |error: &StopError| error.source().map(ToString::to_string);
+        assert_eq!(
+            source(&StopError::Signal(io::Error::other("denied"))),
+            Some("denied".to_owned())
+        );
+        let cleanup = StopError::Cleanup {
+            outcome: StopOutcome::Stopped,
+            failures: vec![
+                CleanupFailure::Payload(io::Error::other("busy")),
+                CleanupFailure::Instance(InstanceError::UnsafePath),
+            ],
+        };
+        assert_eq!(
+            source(&cleanup),
+            Some("payload cleanup failed: busy".to_owned())
+        );
+        let no_failures = StopError::Cleanup {
+            outcome: StopOutcome::AlreadyGone,
+            failures: Vec::new(),
+        };
+        assert_eq!(source(&no_failures), None);
+        assert_eq!(
+            source(&StopError::Instance(InstanceError::UnsafePath)),
+            Some("instance state path is unsafe".to_owned())
+        );
+        for error in [
+            StopError::InvalidId("x-1".to_owned()),
+            StopError::Unknown("i-7".to_owned()),
+            StopError::Corrupt("i-7".to_owned()),
+            StopError::Survived {
+                id: "i-7".to_owned(),
+            },
+        ] {
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
+
+    // Catches the wait giving up while the recorded process may still be
+    // alive: a matching running identity and an unreadable (transient) one
+    // both keep the wait going until the process is gone.
+    #[test]
+    fn waiting_continues_while_the_recorded_process_runs_or_is_unreadable() {
+        let state = recorded_state();
+        let mut calls = 0;
+        let outcome = wait_for_exit_with(&state, Duration::from_secs(5), |pid| {
+            assert_eq!(pid, state.pid);
+            calls += 1;
+            match calls {
+                1 => Probe::Transient,
+                2 => Probe::Found(identity(true, 7, "qemu")),
+                _ => Probe::Gone,
+            }
+        });
+        assert_eq!(outcome, WaitOutcome::Gone);
+        assert_eq!(calls, 3);
+    }
+
+    // Catches more signals reaching a pid whose recorded process has ended:
+    // a zombie, a different start token or a different comm all mean the
+    // recorded process is gone, without waiting for the budget.
+    #[test]
+    fn an_ended_or_replaced_process_counts_as_gone_at_once() {
+        let state = recorded_state();
+        for current in [
+            identity(false, 7, "qemu"),
+            identity(true, 8, "qemu"),
+            identity(true, 7, "other"),
+        ] {
+            let mut current = Some(current);
+            let mut calls = 0;
+            let outcome = wait_for_exit_with(&state, Duration::from_secs(5), |_| {
+                calls += 1;
+                current.take().map_or(Probe::Gone, Probe::Found)
+            });
+            assert_eq!(outcome, WaitOutcome::Gone);
+            assert_eq!(calls, 1);
+        }
+    }
+
+    // Catches the wait returning before its budget is spent, or never
+    // returning: a process that keeps running or stays unreadable is still
+    // alive once the deadline passes, and only then.
+    #[test]
+    fn waiting_gives_up_at_the_deadline() {
+        let state = recorded_state();
+        let budget = Duration::from_millis(50);
+        let probes: [fn() -> Probe; 2] = [
+            || Probe::Found(identity(true, 7, "qemu")),
+            || Probe::Transient,
+        ];
+        for probe in probes {
+            let started = Instant::now();
+            let outcome = wait_for_exit_with(&state, budget, |_| probe());
+            assert_eq!(outcome, WaitOutcome::StillAlive);
+            assert!(started.elapsed() >= budget);
+        }
+    }
+
+    // Catches stop giving up on a live instance after SIGTERM: a process
+    // that ignores SIGTERM past the grace period must receive SIGKILL, and
+    // stop must report it stopped only once it is gone.
+    #[test]
+    #[cfg(unix)]
+    fn stop_kills_an_instance_that_ignores_sigterm() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let mut sleeper = spawn_group_sleeper_ignoring_sigterm();
+        let payload = payload_root();
+        let handle = dir
+            .register(
+                "hello",
+                sleeper.id(),
+                helper_program().as_os_str(),
+                &payload,
+            )
+            .unwrap();
+
+        let report = dir.stop(handle.id(), Duration::from_millis(100));
+        // stopが戻った時点で、未回収のchildも既に終了している。
+        let status = sleeper.try_wait().expect("try_wait must work");
+        if status.is_none() {
+            let _ = sleeper.kill();
+            let _ = sleeper.wait();
+        }
+
+        assert_eq!(report.unwrap().outcome, StopOutcome::Stopped);
+        assert_eq!(
+            status.and_then(|status| status.signal()),
+            Some(libc::SIGKILL),
+            "a process ignoring SIGTERM must be killed before stop returns"
+        );
+        assert!(!payload.exists());
+        assert!(dir.list().unwrap().is_empty());
+    }
+
+    // Catches the stop signal reaching only the recorded pid: a process the
+    // instance left in its process group must be terminated too.
+    #[test]
+    #[cfg(unix)]
+    fn stop_signals_the_whole_process_group() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let mut leader = spawn_group_sleeper();
+        let leader_group = libc::pid_t::try_from(leader.id()).unwrap();
+        let mut member = group_sleeper_command()
+            .process_group(leader_group)
+            .spawn()
+            .expect("a sleeper must join the leader's process group");
+        let payload = payload_root();
+        let handle = dir
+            .register("hello", leader.id(), helper_program().as_os_str(), &payload)
+            .unwrap();
+
+        let report = dir.stop(handle.id(), Duration::from_secs(2));
+        leader.wait().unwrap();
+        let member_status = wait_until(&mut member, Duration::from_secs(5));
+
+        assert_eq!(report.unwrap().outcome, StopOutcome::Stopped);
+        assert_eq!(
+            member_status.and_then(|status| status.signal()),
+            Some(libc::SIGTERM),
+            "a process in the instance's group must receive the stop signal"
+        );
+    }
+
+    // Catches a signal to a target that is already gone being reported as a
+    // failure: ESRCH from the pid or from its group means there is nothing
+    // left to stop.
+    #[test]
+    #[cfg(unix)]
+    fn signaling_a_vanished_process_and_group_succeeds() {
+        assert!(!crate::instance::process_exists(VANISHED_PID));
+        assert!(super::signal_process(VANISHED_PID, libc::SIGTERM).is_ok());
+    }
+
+    // Catches a payload dir that is already gone being reported as a cleanup
+    // failure: there is nothing left to remove, so stop succeeds.
+    #[test]
+    #[cfg(unix)]
+    fn stop_succeeds_when_the_payload_dir_is_already_gone() {
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let payload = payload_root();
+        fs::remove_dir(&payload).unwrap();
+        let id = forge_stale_state(&root, payload);
+
+        let report = dir.stop(&id, Duration::from_secs(1)).unwrap();
+
+        assert_eq!(report.outcome, StopOutcome::AlreadyGone);
+        assert!(dir.lookup(&id).unwrap().is_none());
+    }
+
+    // Catches an uninspectable payload path being mistaken for an absent
+    // one: only NotFound means there is nothing to remove, and any other
+    // error while checking the recorded path is a cleanup failure.
+    #[test]
+    #[cfg(unix)]
+    fn stop_reports_a_payload_path_it_cannot_inspect() {
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let file = root.0.join("not-a-directory");
+        fs::write(&file, b"").unwrap();
+        let id = forge_stale_state(&root, file.join("minicontainer-run-under-a-file"));
+
+        match dir.stop(&id, Duration::from_secs(1)) {
+            Err(StopError::Cleanup { outcome, failures }) => {
+                assert_eq!(outcome, StopOutcome::AlreadyGone);
+                assert!(
+                    matches!(failures.as_slice(), [CleanupFailure::Payload(_)]),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("an uninspectable payload path must fail cleanup, got {other:?}"),
+        }
+        assert!(dir.lookup(&id).unwrap().is_none());
+    }
+
+    // Catches a regular file passing the payload shape check: only a real
+    // directory may be removed, so a file named like a payload dir is left
+    // in place and reported.
+    #[test]
+    #[cfg(unix)]
+    fn stop_refuses_a_payload_path_that_is_a_regular_file() {
+        let root = TempRoot::create();
+        let dir = open_dir(&root);
+        let payload = payload_root();
+        fs::remove_dir(&payload).unwrap();
+        fs::write(&payload, b"not a directory").unwrap();
+        let id = forge_stale_state(&root, payload.clone());
+
+        let outcome = dir.stop(&id, Duration::from_secs(1));
+        let survived = payload.is_file();
+        let _ = fs::remove_file(&payload);
+
+        match outcome {
+            Err(StopError::Cleanup { outcome, failures }) => {
+                assert_eq!(outcome, StopOutcome::AlreadyGone);
+                assert!(
+                    matches!(
+                        failures.as_slice(),
+                        [CleanupFailure::Payload(error)]
+                            if error.kind() == io::ErrorKind::InvalidInput
+                    ),
+                    "{failures:?}"
+                );
+            }
+            other => panic!("a regular file must fail the payload check, got {other:?}"),
+        }
+        assert!(survived, "a regular file must not be removed");
     }
 }
