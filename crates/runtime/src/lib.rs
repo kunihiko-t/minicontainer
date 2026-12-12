@@ -1535,6 +1535,283 @@ mod tests {
         }
     }
 
+    // Catches ending the grace period as soon as it starts: a guest whose
+    // Exit frame arrives after the forwarded signal, inside the grace, still
+    // reports its own outcome.
+    #[test]
+    fn a_guest_exit_inside_the_grace_period_is_reported() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let payload = Rc::new(RefCell::new(None));
+        let runtime = Runtime::new(FakeBackend::events(
+            trace.clone(),
+            payload.clone(),
+            vec![
+                ProcessEvent::Uart(guest_stream(7)),
+                ProcessEvent::Exited(successful_process()),
+            ],
+        ))
+        .with_signal_grace(Duration::from_secs(60));
+        let interrupts = ScriptedInterrupts::observing([Some(SignalObservation {
+            first: HostSignal::Interrupt,
+            count: 1,
+        })]);
+
+        let outcome = runtime
+            .run(RunRequest {
+                bundle: &valid_bundle(),
+                kernel: "/kernel".as_ref(),
+                deadline: Duration::from_secs(60),
+                resources: QemuResources::DEFAULT,
+                input: None,
+                interrupts: Some(&interrupts),
+                instances: None,
+            })
+            .unwrap();
+
+        assert_eq!(outcome.exit_code, 7);
+        assert_eq!(
+            trace.borrow().as_slice(),
+            ["spawn", "sigint", "decode", "exit", "reap"]
+        );
+    }
+
+    // Catches waiting out the grace when signals piled up before the first
+    // poll: the user already asked twice, so the run stops at once instead of
+    // reading the guest outcome that is on its way.
+    #[test]
+    fn signals_that_pile_up_before_the_first_poll_skip_the_grace() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let payload = Rc::new(RefCell::new(None));
+        let runtime = Runtime::new(FakeBackend::events(
+            trace.clone(),
+            payload.clone(),
+            vec![
+                ProcessEvent::Uart(guest_stream(7)),
+                ProcessEvent::Exited(successful_process()),
+            ],
+        ))
+        .with_signal_grace(Duration::from_secs(60));
+        let interrupts = ScriptedInterrupts::observing([Some(SignalObservation {
+            first: HostSignal::Terminate,
+            count: 2,
+        })]);
+
+        let error = runtime
+            .run(RunRequest {
+                bundle: &valid_bundle(),
+                kernel: "/kernel".as_ref(),
+                deadline: Duration::from_secs(60),
+                resources: QemuResources::DEFAULT,
+                input: None,
+                interrupts: Some(&interrupts),
+                instances: None,
+            })
+            .unwrap_err();
+
+        assert!(
+            matches!(error, RuntimeError::Interrupted(HostSignal::Terminate)),
+            "piled-up signals must interrupt the run, got {error:?}"
+        );
+        // 最初のsignalだけを転送し、guestの出力は読まずに回収する。
+        assert_eq!(trace.borrow().as_slice(), ["spawn", "sigterm", "reap"]);
+        assert!(!payload.borrow().as_ref().unwrap().exists());
+    }
+
+    // Catches the event loop spinning instead of sleeping: while a signal
+    // source or a stdin forwarder needs it to wake up, each `next_event`
+    // waits up to one poll interval, never until a deadline already passed.
+    #[test]
+    fn the_event_loop_sleeps_between_polls() {
+        /// readyを返した後は、渡された期限まで眠ってからtimeoutを返すchild。
+        struct SleepyChild {
+            calls: Rc<Cell<u32>>,
+            ready: Option<Vec<u8>>,
+        }
+
+        impl ProcessControl for SleepyChild {
+            fn id(&self) -> u32 {
+                7
+            }
+
+            fn take_stdin(&mut self) -> Option<Box<dyn Write + Send + 'static>> {
+                Some(Box::new(io::sink()))
+            }
+
+            fn next_event(&mut self, deadline: Instant) -> Result<ProcessEvent, ProcessError> {
+                self.calls.set(self.calls.get() + 1);
+                if let Some(stream) = self.ready.take() {
+                    return Ok(ProcessEvent::Uart(stream));
+                }
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                Ok(ProcessEvent::TimedOut)
+            }
+
+            fn send_signal(&mut self, _signal: HostSignal) -> Result<(), ProcessError> {
+                Ok(())
+            }
+
+            fn terminate_and_reap(&mut self) -> Result<ProcessStatus, ProcessError> {
+                Ok(successful_process())
+            }
+        }
+
+        struct SleepyBackend {
+            calls: Rc<Cell<u32>>,
+            ready: bool,
+        }
+
+        impl ProcessBackend for SleepyBackend {
+            type Child = SleepyChild;
+
+            fn spawn(&self, _command: &QemuCommand) -> Result<Self::Child, ProcessError> {
+                Ok(SleepyChild {
+                    calls: self.calls.clone(),
+                    ready: self.ready.then(ready_frame),
+                })
+            }
+        }
+
+        struct BlockingReader(mpsc::Receiver<()>);
+
+        impl Read for BlockingReader {
+            fn read(&mut self, _output: &mut [u8]) -> io::Result<usize> {
+                // senderが生きている間は待ち続け、forwarderを生かしておく。
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+
+        let interrupts = ScriptedInterrupts::observing([None]);
+        for with_input in [false, true] {
+            let calls = Rc::new(Cell::new(0));
+            let (keep_open, park) = mpsc::channel();
+            let input: Option<Box<dyn Read + Send>> = if with_input {
+                Some(Box::new(BlockingReader(park)))
+            } else {
+                None
+            };
+            let error = Runtime::new(SleepyBackend {
+                calls: calls.clone(),
+                ready: with_input,
+            })
+            .run(RunRequest {
+                bundle: &valid_bundle(),
+                kernel: "/kernel".as_ref(),
+                deadline: Duration::from_millis(200),
+                resources: QemuResources::DEFAULT,
+                input,
+                interrupts: (!with_input).then_some(&interrupts as &dyn InterruptSource),
+                instances: None,
+            })
+            .unwrap_err();
+            drop(keep_open);
+
+            assert!(
+                matches!(error, RuntimeError::Process(ProcessError::TimedOut)),
+                "the run must time out, got {error:?}"
+            );
+            // 10 msごとに起きるので200 msでは20回前後になる。過去の期限を
+            // 渡すloopは同じ時間に数千回まわる。
+            assert!(
+                calls.get() < 100,
+                "next_event ran {} times (input: {with_input})",
+                calls.get()
+            );
+        }
+    }
+
+    // Catches dropping payload cleanup failures: a payload directory that
+    // cannot be removed must reach the caller even when the guest succeeded.
+    #[test]
+    fn a_payload_directory_that_cannot_be_removed_is_reported() {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let payload = Rc::new(RefCell::new(None::<PathBuf>));
+        let runtime = Runtime::new(FakeBackend::events(
+            trace.clone(),
+            payload.clone(),
+            vec![
+                ProcessEvent::Uart(guest_stream(0)),
+                ProcessEvent::Exited(successful_process()),
+            ],
+        ));
+        let litter = payload.clone();
+        let mut sink = RecordingSink::new(trace).on_push(move || {
+            // payload dirへ別のfileを置き、空dirの削除を失敗させる。
+            let path = litter.borrow().as_ref().unwrap().with_file_name("litter");
+            fs::write(path, b"").unwrap();
+        });
+
+        let error = runtime
+            .run_with_sink(
+                RunRequest {
+                    bundle: &valid_bundle(),
+                    kernel: "/kernel".as_ref(),
+                    deadline: Duration::from_secs(5),
+                    resources: QemuResources::DEFAULT,
+                    input: None,
+                    interrupts: None,
+                    instances: None,
+                },
+                &mut sink,
+            )
+            .unwrap_err();
+
+        let root = payload
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let leftover = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            matches!(&error, RuntimeError::CleanupOnly(failures)
+                if matches!(failures.as_slice(), [CleanupFailure::Payload(_)])),
+            "the stuck payload directory must be reported, got {error:?}"
+        );
+        assert_eq!(leftover, ["litter"], "only the payload file is removed");
+    }
+
+    // Catches hiding a real removal failure of a detached payload tree, or
+    // reporting a tree that is already gone: a missing root is clean, while
+    // a root that is not a directory fails.
+    #[test]
+    fn removing_a_payload_tree_tolerates_only_a_missing_root() {
+        let scratch = InstanceTemp::create();
+        let root = scratch.0.join("payload");
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(root.join("logs/uart.log"), b"log").unwrap();
+        assert!(super::remove_payload_tree(&root).is_empty());
+        assert!(!root.exists());
+        assert!(super::remove_payload_tree(&root).is_empty());
+
+        fs::write(&root, b"not a directory").unwrap();
+        let failures = super::remove_payload_tree(&root);
+        assert!(
+            matches!(failures.as_slice(), [CleanupFailure::Payload(_)]),
+            "a root that cannot be removed must be reported, got {failures:?}"
+        );
+    }
+
+    // Catches a wrong signal name in diagnostics or a lost mapping from a
+    // signal handler's number: only SIGINT and SIGTERM interrupt a run.
+    #[test]
+    fn host_signals_map_between_names_and_numbers() {
+        for (signal, name, signo) in [
+            (HostSignal::Interrupt, "SIGINT", libc::SIGINT),
+            (HostSignal::Terminate, "SIGTERM", libc::SIGTERM),
+        ] {
+            assert_eq!(signal.name(), name);
+            assert_eq!(signal.signo(), signo);
+            assert_eq!(HostSignal::from_signo(signo), Some(signal));
+        }
+        assert_eq!(HostSignal::from_signo(libc::SIGHUP), None);
+    }
+
     // Catches a pending signal outranking an elapsed deadline: a run that is
     // already over the deadline must keep the timeout outcome rather than
     // starting a grace period.
@@ -1572,63 +1849,69 @@ mod tests {
 
     // Catches forwarding input before Ready or forgetting the EOF frame: the
     // guest must receive the bytes as Stdin frames followed by the sentinel,
-    // and only after the ABI handshake.
+    // and only after the ABI handshake. A guest at the first minor that
+    // decodes Stdin frames (1) receives input just like a current one.
     #[test]
     fn stdin_bytes_are_forwarded_as_frames_after_ready() {
-        let capture = Arc::new(Mutex::new(Vec::new()));
-        let trace = Rc::new(RefCell::new(Vec::new()));
-        let payload = Rc::new(RefCell::new(None));
-        let runtime = Runtime::new(
-            FakeBackend::events(
-                trace.clone(),
-                payload.clone(),
-                vec![
-                    ProcessEvent::Uart(guest_stream(0)),
-                    ProcessEvent::Exited(successful_process()),
-                ],
-            )
-            .stdin(SharedBuffer(capture.clone())),
-        );
-
-        let outcome = runtime
-            .run(RunRequest {
-                bundle: &valid_bundle(),
-                kernel: "/kernel".as_ref(),
-                deadline: Duration::from_secs(5),
-                resources: QemuResources::DEFAULT,
-                input: Some(Box::new(&b"abc\x00\xff"[..])),
-                interrupts: None,
-                instances: None,
-            })
-            .unwrap();
-
-        assert_eq!(outcome.exit_code, 0);
-        // forwarderは非同期なので、run終了後に書き込み完了を待つ。
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let frames = loop {
-            let frames = minicontainer_protocol::Decoder::new()
-                .push(&capture.lock().unwrap())
-                .unwrap_or_default();
-            if frames.len() >= 2 {
-                break frames;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the forwarded frames never arrived, got {frames:?}"
+        for minor in [super::STDIN_ABI_MINOR, minios_abi::boot::BOOT_ABI_MINOR] {
+            let capture = Arc::new(Mutex::new(Vec::new()));
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let payload = Rc::new(RefCell::new(None));
+            let mut stream = ready_frame_minor(minor);
+            stream.extend_from_slice(&frame(FrameKind::Exit, &0_u32.to_le_bytes()));
+            let runtime = Runtime::new(
+                FakeBackend::events(
+                    trace.clone(),
+                    payload.clone(),
+                    vec![
+                        ProcessEvent::Uart(stream),
+                        ProcessEvent::Exited(successful_process()),
+                    ],
+                )
+                .stdin(SharedBuffer(capture.clone())),
             );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(
-            frames
-                .iter()
-                .map(|frame| frame.payload.as_slice())
-                .collect::<Vec<_>>(),
-            vec![b"abc\x00\xff".as_slice(), b""]
-        );
-        assert!(
-            frames.iter().all(|frame| frame.kind == FrameKind::Stdin),
-            "all forwarded frames must be Stdin, got {frames:?}"
-        );
+
+            let outcome = runtime
+                .run(RunRequest {
+                    bundle: &valid_bundle(),
+                    kernel: "/kernel".as_ref(),
+                    deadline: Duration::from_secs(5),
+                    resources: QemuResources::DEFAULT,
+                    input: Some(Box::new(&b"abc\x00\xff"[..])),
+                    interrupts: None,
+                    instances: None,
+                })
+                .unwrap();
+
+            assert_eq!(outcome.exit_code, 0);
+            // forwarderは非同期なので、run終了後に書き込み完了を待つ。
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let frames = loop {
+                let frames = minicontainer_protocol::Decoder::new()
+                    .push(&capture.lock().unwrap())
+                    .unwrap_or_default();
+                if frames.len() >= 2 {
+                    break frames;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "the forwarded frames never arrived at minor {minor}, got {frames:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(
+                frames
+                    .iter()
+                    .map(|frame| frame.payload.as_slice())
+                    .collect::<Vec<_>>(),
+                vec![b"abc\x00\xff".as_slice(), b""],
+                "minor {minor}"
+            );
+            assert!(
+                frames.iter().all(|frame| frame.kind == FrameKind::Stdin),
+                "all forwarded frames must be Stdin, got {frames:?}"
+            );
+        }
     }
 
     // Catches a host stdin read failure being swallowed: the run must fail
