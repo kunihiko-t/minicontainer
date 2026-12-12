@@ -295,10 +295,11 @@ impl<B: ProcessBackend> Runtime<B> {
             }
             match child.next_event(event_deadline) {
                 Ok(ProcessEvent::Uart(bytes)) => {
-                    let events = match session.push_uart(&bytes) {
-                        Ok(events) => events,
-                        Err(error) => break Err(RuntimeError::Session(error)),
-                    };
+                    // errorより前に復元したeventも先にsinkへ渡す。guestがpanic
+                    // する直前の出力は、panic messageと同じreadで届いても表示
+                    // され、結果がUARTの区切りで変わらない。
+                    let mut events = Vec::new();
+                    let pushed = session.push_uart_into(&bytes, &mut events);
                     for event in &events {
                         if let Err(error) = sink.push(event) {
                             break 'events Err(RuntimeError::Consumer(error));
@@ -311,6 +312,9 @@ impl<B: ProcessBackend> Runtime<B> {
                                 Err(error) => break 'events Err(error),
                             }
                         }
+                    }
+                    if let Err(error) = pushed {
+                        break Err(RuntimeError::Session(error));
                     }
                 }
                 Ok(ProcessEvent::Diagnostic(_)) => {}
@@ -945,6 +949,72 @@ mod tests {
             sink.reaps_at_push
         );
         assert!(trace.borrow().contains(&"reap"));
+    }
+
+    // Production break caught: after Ready, a MiniOS kernel panic reaches the
+    // host as a GuestError frame. Arriving in the same UART read as the guest's
+    // last Stdout frame, it made the run fail without the sink ever showing
+    // that output. Bytes that are not a frame header dropped it the same way.
+    #[test]
+    fn output_read_together_with_a_failure_still_reaches_the_sink() {
+        let cases = [
+            (
+                frame(FrameKind::GuestError, b"MiniOS panic: boom"),
+                SessionError::GuestError(b"MiniOS panic: boom".to_vec()),
+            ),
+            (
+                b"corrupt bytes, not a frame header".to_vec(),
+                SessionError::Protocol(minicontainer_protocol::ProtocolError::Header(
+                    minios_abi::control::ControlError::WrongMagic,
+                )),
+            ),
+        ];
+
+        for (tail, expected) in cases {
+            let mut stream = ready_frame();
+            stream.extend_from_slice(&frame(FrameKind::Stdout, b"last words\n"));
+            stream.extend_from_slice(&tail);
+            let trace = Rc::new(RefCell::new(Vec::new()));
+            let payload = Rc::new(RefCell::new(None));
+            let runtime = Runtime::new(FakeBackend::events(
+                trace.clone(),
+                payload.clone(),
+                vec![
+                    ProcessEvent::Uart(stream),
+                    ProcessEvent::Exited(successful_process()),
+                ],
+            ));
+            let mut sink = RecordingSink::new(trace.clone());
+
+            let error = runtime
+                .run_with_sink(
+                    RunRequest {
+                        bundle: &valid_bundle(),
+                        kernel: "/kernel".as_ref(),
+                        deadline: Duration::from_secs(1),
+                        resources: QemuResources::DEFAULT,
+                        input: None,
+                        interrupts: None,
+                        instances: None,
+                    },
+                    &mut sink,
+                )
+                .unwrap_err();
+
+            assert!(
+                matches!(&error, RuntimeError::Session(actual) if *actual == expected),
+                "expected {expected:?}, got {error:?}"
+            );
+            assert_eq!(
+                sink.events,
+                vec![
+                    SessionEvent::Ready,
+                    SessionEvent::Stdout(b"last words\n".to_vec()),
+                ]
+            );
+            assert!(trace.borrow().contains(&"reap"));
+            assert!(!payload.borrow().as_ref().unwrap().exists());
+        }
     }
 
     // Catches losing a control frame that straddles two UART reads: the

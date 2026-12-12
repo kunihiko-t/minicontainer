@@ -219,13 +219,17 @@ impl<D: DetachBackend> DetachedRuntime<D> {
             match read_uart(&mut uart, &logs.uart) {
                 Ok(bytes) if bytes.is_empty() => {}
                 Ok(bytes) => {
-                    let events = session.push_uart(&bytes).map_err(RuntimeError::Session)?;
+                    // Readyより後ろでerrorになっても、Readyを観測した起動は成功で
+                    // ある。errorが同じreadで届いたかどうかで結果を変えない。
+                    let mut events = Vec::new();
+                    let pushed = session.push_uart_into(&bytes, &mut events);
                     if events
                         .iter()
                         .any(|event| matches!(event, SessionEvent::Ready))
                     {
                         return Ok(());
                     }
+                    pushed.map_err(RuntimeError::Session)?;
                 }
                 Err(error) => return Err(RuntimeError::Io(error)),
             }
@@ -882,6 +886,58 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(child.polls, 1);
+        }
+    }
+
+    /// 動き続けているchild。handshakeが読むUART logはtest側が先に書く。
+    struct StillRunning;
+    impl DetachedChild for StillRunning {
+        fn id(&self) -> u32 {
+            1
+        }
+        fn try_wait(&mut self) -> Result<Option<ProcessStatus>, ProcessError> {
+            Ok(None)
+        }
+        fn send_signal(&mut self, _: HostSignal) -> Result<(), ProcessError> {
+            panic!("not expected")
+        }
+        fn terminate_and_reap(&mut self) -> Result<ProcessStatus, ProcessError> {
+            panic!("not expected")
+        }
+        fn release(self) {
+            panic!("not expected")
+        }
+    }
+
+    // Catches failing the handshake when Ready and a later failure (a
+    // GuestError frame, or bytes that are not a frame header) arrive in one
+    // read. Read separately, the same stream already completed the handshake,
+    // so the detach outcome depended on the read boundary.
+    #[test]
+    fn ready_followed_by_a_failure_in_one_read_completes_the_handshake() {
+        let root = TempRoot::create();
+        let logs = DetachLogs {
+            uart: root.0.join("uart.log"),
+            diagnostics: root.0.join("qemu.log"),
+        };
+        let runtime = DetachedRuntime::new(HandshakeOnly::<StillRunning>(std::marker::PhantomData));
+
+        for tail in [
+            frame(FrameKind::GuestError, b"MiniOS panic: boom"),
+            b"corrupt bytes, not a frame header".to_vec(),
+        ] {
+            let mut bytes = ready_frame();
+            bytes.extend_from_slice(&tail);
+            fs::write(&logs.uart, &bytes).unwrap();
+
+            runtime
+                .await_ready(
+                    &mut StillRunning,
+                    &logs,
+                    Instant::now() + Duration::from_secs(1),
+                    None,
+                )
+                .unwrap();
         }
     }
 

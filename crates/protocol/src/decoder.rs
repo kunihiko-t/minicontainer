@@ -18,10 +18,28 @@ impl Decoder {
         Self::default()
     }
 
+    /// `bytes`を足し、完成したframeを順に返す。
+    ///
+    /// 不正なheaderに当たると、同じ呼び出しで先に完成したframeも返さずに
+    /// `Err`になる。errorより前のframeも要る呼び出し側は[`Self::push_into`]を使う。
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>, ProtocolError> {
+        let mut frames = Vec::new();
+        self.push_into(bytes, &mut frames)?;
+        Ok(frames)
+    }
+
+    /// `bytes`を足し、完成したframeを順に`frames`の末尾へ加える。
+    ///
+    /// 不正なheaderに当たると`Err`を返すが、その前に完成したframeは`frames`に
+    /// 残る。UARTのbytesがどこで区切られて届いても、errorより前のframeと
+    /// error自体は変わらない。
+    pub fn push_into(
+        &mut self,
+        bytes: &[u8],
+        frames: &mut Vec<Frame>,
+    ) -> Result<(), ProtocolError> {
         self.buffer.extend_from_slice(bytes);
 
-        let mut frames = Vec::new();
         let mut consumed = 0;
 
         while self.buffer.len() - consumed >= FRAME_HEADER_LEN {
@@ -52,7 +70,7 @@ impl Decoder {
             self.buffer.drain(..consumed);
         }
 
-        Ok(frames)
+        Ok(())
     }
 
     /// UARTの終端で、未完了frameが残っていないことを確認する。
@@ -328,6 +346,39 @@ mod tests {
                 payload: b"later".to_vec(),
             }]
         );
+    }
+
+    // Catches dropping the frames already decoded in the same push when a
+    // later header is malformed: whether the caller saw a frame then depended
+    // on where the UART read happened to split the stream.
+    #[test]
+    fn push_into_keeps_frames_before_a_malformed_header_at_every_split() {
+        let mut bytes = encode_test_frame(FrameKind::Stdout, b"last words\n");
+        bytes.extend_from_slice(b"corrupt bytes, not a frame header");
+
+        for split in 0..=bytes.len() {
+            let mut decoder = Decoder::new();
+            let mut frames = Vec::new();
+            let result = decoder
+                .push_into(&bytes[..split], &mut frames)
+                .and_then(|()| decoder.push_into(&bytes[split..], &mut frames));
+
+            assert_eq!(
+                frames,
+                vec![Frame {
+                    kind: FrameKind::Stdout,
+                    payload: b"last words\n".to_vec(),
+                }],
+                "split at byte {split}"
+            );
+            assert_eq!(
+                result,
+                Err(crate::ProtocolError::Header(
+                    minios_abi::control::ControlError::WrongMagic
+                )),
+                "split at byte {split}"
+            );
+        }
     }
 
     // Characterization contract: the decoder delegates Ready's fixed payload

@@ -23,6 +23,19 @@ decoderはheaderとpayloadを復元し、不正なheaderと64 KiBを超えるpay
 
 Readyより前の出力frame、二度目のReadyは拒否する。
 
+## errorより前に届いたframe
+
+一度のreadで届いたbytesの途中でerrorになっても、それより前のframeから復元したeventは捨てない。
+`Session::push_uart_into`はerrorを返す前に、それらのeventを呼び出し側のvecへ加える。
+runtimeはそのeventを転送先へ渡してからrunを失敗させる。
+Ready後のkernel panicは`GuestError` frameで届くため、guestの最後の出力と同じreadに入ることがある。
+その出力も、readの区切りに関係なく表示される。
+
+不正なheaderより前に完成したframeが状態に合わない場合は、streamの中で先に起きたそちらのerrorを返す。
+最初のerrorまでのeventとerror自体は、UARTのbytesがどこで区切られて届いても変わらない。
+detached runのhandshakeはReadyを観測した時点で成功し、同じreadでReadyの後ろにerrorがあっても結果は変わらない。
+`Session::push_uart`はerrorのときに同じ呼び出しのeventを返さないため、runtimeは使わない。
+
 ## hostからguestへのstdin
 
 Guest ABI v1.1以降 (minor 1以上) では、hostからguestへ`Stdin` frameを送れる。

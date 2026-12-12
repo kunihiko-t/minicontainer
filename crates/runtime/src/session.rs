@@ -223,19 +223,41 @@ impl Session {
         self.guest_abi_minor
     }
 
-    /// QEMU stdoutから届いたUART bytesを処理する。
+    /// QEMU stdoutから届いたUART bytesを処理し、復元したeventを順に返す。
+    ///
+    /// errorになると、同じ呼び出しで先に復元したeventも返さない。errorより
+    /// 前のeventも要る呼び出し側は[`Self::push_uart_into`]を使う。
     pub fn push_uart(&mut self, bytes: &[u8]) -> Result<Vec<SessionEvent>, SessionError> {
-        let frames = if self.control_started {
-            self.decoder.push(bytes).map_err(SessionError::Protocol)?
+        let mut events = Vec::new();
+        self.push_uart_into(bytes, &mut events)?;
+        Ok(events)
+    }
+
+    /// QEMU stdoutから届いたUART bytesを処理し、復元したeventを順に`events`の
+    /// 末尾へ加える。
+    ///
+    /// 不正なbytesや、状態に合わないframeに当たると`Err`を返すが、その前に
+    /// 復元したeventは`events`に残る。UARTのbytesがどこで区切られて届いても、
+    /// errorより前のeventとerror自体は変わらない。guestがpanicする直前の出力は、
+    /// panic messageと同じreadで届いても失われない。
+    pub fn push_uart_into(
+        &mut self,
+        bytes: &[u8],
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<(), SessionError> {
+        let mut frames = Vec::new();
+        let decoded = if self.control_started {
+            self.decoder.push_into(bytes, &mut frames)
         } else {
             match self.first_control_bytes(bytes)? {
-                Some(control_bytes) => self
-                    .start_control_stream(control_bytes)
-                    .map_err(SessionError::Protocol)?,
-                None => return Ok(Vec::new()),
+                Some(control_bytes) => self.start_control_stream(&control_bytes, &mut frames),
+                None => return Ok(()),
             }
         };
-        self.handle_frames(frames)
+        // 不正なheaderより前に完成したframeを先に処理する。そのframeが状態に
+        // 合わなければ、streamの中で先に起きたそちらのerrorを返す。
+        self.handle_frames(frames, events)?;
+        decoded.map_err(SessionError::Protocol)
     }
 
     /// Ready前に出力されたfirmwareの診断bytes。
@@ -315,9 +337,13 @@ impl Session {
         Ok(None)
     }
 
-    fn start_control_stream(&mut self, bytes: Vec<u8>) -> Result<Vec<Frame>, ProtocolError> {
+    fn start_control_stream(
+        &mut self,
+        bytes: &[u8],
+        frames: &mut Vec<Frame>,
+    ) -> Result<(), ProtocolError> {
         self.control_started = true;
-        self.decoder.push(&bytes)
+        self.decoder.push_into(bytes, frames)
     }
 
     /// 三つのguest出力bufferへ`extra` byteを足しても上限内に収まるか検査する。
@@ -350,16 +376,22 @@ impl Session {
         Ok(())
     }
 
-    fn handle_frames(&mut self, frames: Vec<Frame>) -> Result<Vec<SessionEvent>, SessionError> {
-        let mut events = Vec::new();
+    /// frameを順に処理し、eventを`events`の末尾へ加える。
+    ///
+    /// 状態に合わないframeでerrorになっても、それより前のframeのeventは残る。
+    fn handle_frames(
+        &mut self,
+        frames: Vec<Frame>,
+        events: &mut Vec<SessionEvent>,
+    ) -> Result<(), SessionError> {
         for frame in frames {
             match self.state {
-                State::AwaitReady => self.handle_initial_frame(frame, &mut events)?,
-                State::Running => self.handle_running_frame(frame, &mut events)?,
-                State::Exited(_) => self.handle_exited_frame(frame, &mut events)?,
+                State::AwaitReady => self.handle_initial_frame(frame, events)?,
+                State::Running => self.handle_running_frame(frame, events)?,
+                State::Exited(_) => self.handle_exited_frame(frame, events)?,
             }
         }
-        Ok(events)
+        Ok(())
     }
 
     /// Exit受信後のframeを処理する。
@@ -1003,6 +1035,109 @@ mod tests {
                 ControlError::WrongMagic
             )))
         );
+    }
+
+    // Production break caught: after Ready, a MiniOS kernel panic reaches the
+    // host as a GuestError frame. When it arrived in the same UART read as the
+    // guest's last Stdout frame, the session returned only the guest error and
+    // lost that output; split across reads, the output was kept.
+    #[test]
+    fn events_before_a_guest_error_survive_every_two_chunk_split() {
+        let mut stream = b"OpenSBI\n".to_vec();
+        stream.extend_from_slice(&ready_frame());
+        stream.extend_from_slice(&frame(FrameKind::Stdout, b"last words\n"));
+        stream.extend_from_slice(&frame(FrameKind::GuestError, b"MiniOS panic: boom"));
+
+        for split in 0..=stream.len() {
+            let mut session = Session::new();
+            let mut events = Vec::new();
+            let result = session
+                .push_uart_into(&stream[..split], &mut events)
+                .and_then(|()| session.push_uart_into(&stream[split..], &mut events));
+
+            assert_eq!(
+                events,
+                vec![
+                    SessionEvent::Ready,
+                    SessionEvent::Stdout(b"last words\n".to_vec()),
+                ],
+                "split at byte {split}"
+            );
+            assert_eq!(
+                result,
+                Err(SessionError::GuestError(b"MiniOS panic: boom".to_vec())),
+                "split at byte {split}"
+            );
+        }
+    }
+
+    // Catches dropping the events decoded in the same read as bytes that are
+    // not a frame header, which made the reported output depend on where the
+    // UART read split the stream.
+    #[test]
+    fn events_before_malformed_bytes_survive_every_two_chunk_split() {
+        let mut stream = b"OpenSBI\n".to_vec();
+        stream.extend_from_slice(&ready_frame());
+        stream.extend_from_slice(&frame(FrameKind::Stdout, b"last words\n"));
+        stream.extend_from_slice(b"corrupt bytes, not a frame header");
+
+        for split in 0..=stream.len() {
+            let mut session = Session::new();
+            let mut events = Vec::new();
+            let result = session
+                .push_uart_into(&stream[..split], &mut events)
+                .and_then(|()| session.push_uart_into(&stream[split..], &mut events));
+
+            assert_eq!(
+                events,
+                vec![
+                    SessionEvent::Ready,
+                    SessionEvent::Stdout(b"last words\n".to_vec()),
+                ],
+                "split at byte {split}"
+            );
+            assert_eq!(
+                result,
+                Err(SessionError::Protocol(ProtocolError::Header(
+                    ControlError::WrongMagic
+                ))),
+                "split at byte {split}"
+            );
+        }
+    }
+
+    // Catches dropping the events decoded in the same read as a frame the
+    // state machine rejects, and catches reporting a malformed header that
+    // comes later in the stream instead of that earlier rejection. Either one
+    // made the result depend on where the UART read split the stream.
+    #[test]
+    fn a_rejected_frame_keeps_earlier_events_and_wins_over_later_malformed_bytes() {
+        let mut stream = frame(FrameKind::Stdout, b"done\n");
+        stream.extend_from_slice(&frame(FrameKind::Exit, &0_u32.to_le_bytes()));
+        stream.extend_from_slice(&frame(FrameKind::Stdout, b"late"));
+        stream.extend_from_slice(b"corrupt bytes, not a frame header");
+
+        for split in 0..=stream.len() {
+            let mut session = ready_session();
+            let mut events = Vec::new();
+            let result = session
+                .push_uart_into(&stream[..split], &mut events)
+                .and_then(|()| session.push_uart_into(&stream[split..], &mut events));
+
+            assert_eq!(
+                events,
+                vec![
+                    SessionEvent::Stdout(b"done\n".to_vec()),
+                    SessionEvent::Exit(0),
+                ],
+                "split at byte {split}"
+            );
+            assert_eq!(
+                result,
+                Err(SessionError::FrameAfterExit(FrameKind::Stdout)),
+                "split at byte {split}"
+            );
+        }
     }
 
     // Catches coupling the session state machine to one preferred UART chunk
