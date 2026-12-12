@@ -1126,20 +1126,25 @@ pub struct RealQemuProbe;
 
 impl QemuProbe for RealQemuProbe {
     fn version_output(&self) -> Result<String, QemuError> {
-        let output = std::process::Command::new(QEMU_PROGRAM)
-            .arg("--version")
-            .output()
-            .map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound => QemuError::Missing,
-                _ => QemuError::Failed { status: None },
-            })?;
-        if !output.status.success() {
-            return Err(QemuError::Failed {
-                status: output.status.code(),
-            });
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        let mut command = std::process::Command::new(QEMU_PROGRAM);
+        command.arg("--version");
+        version_command_output(&mut command)
     }
+}
+
+/// version確認のcommandを実行し、標準出力を返す。programが無ければ
+/// `Missing`、起動できないか成功で終わらなければ`Failed`である。
+fn version_command_output(command: &mut std::process::Command) -> Result<String, QemuError> {
+    let output = command.output().map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => QemuError::Missing,
+        _ => QemuError::Failed { status: None },
+    })?;
+    if !output.status.success() {
+        return Err(QemuError::Failed {
+            status: output.status.code(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// 三要素のtool version。
@@ -2660,6 +2665,52 @@ mod tests {
         );
     }
 
+    // Catches the CLI losing Ctrl-C or SIGTERM: once the handlers are
+    // installed, a signal must be recorded instead of killing minictr, the
+    // first one kept and later ones only counted. A child run of this test
+    // binary raises the signals, so the handlers and the recorded signal never
+    // reach other tests.
+    #[test]
+    fn installed_handlers_record_the_first_signal_and_count_the_rest() {
+        const CHILD: &str = "MINICTR_TEST_SIGNAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            install_signal_handlers();
+            assert_eq!(CliInterrupts.poll(), None);
+            // SAFETY: raiseは呼び出したthreadへ配送し、handlerはatomicを
+            // 更新するだけである。
+            unsafe {
+                libc::raise(libc::SIGINT);
+                libc::raise(libc::SIGTERM);
+            }
+            assert_eq!(
+                CliInterrupts.poll(),
+                Some(SignalObservation {
+                    first: HostSignal::Interrupt,
+                    count: 2,
+                })
+            );
+            return;
+        }
+        // test名は`module_path!`から先頭のcrate名を除いたpathで始まる。
+        let module = module_path!().split_once("::").unwrap().1;
+        let name =
+            format!("{module}::installed_handlers_record_the_first_signal_and_count_the_rest");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // handlerが無ければ子はSIGINTで終わる。filterが外れると0件のまま
+        // 成功するため、1件を走らせたことも見る。
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{:?}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     // Catches ignoring a broken host stdout pipe and exiting zero.
     #[test]
     fn maps_a_stdout_write_failure_to_a_host_error() {
@@ -3086,6 +3137,34 @@ mod tests {
         std::fs::remove_file(&elf_path).unwrap();
     }
 
+    // Catches the bounded read rejecting an input of exactly the limit or
+    // truncating it: both metadata checks and the final length check must
+    // let `limit` bytes through whole.
+    #[test]
+    fn bounded_read_accepts_an_input_of_exactly_the_limit() {
+        let elf_path = write_temp_elf("at-limit.elf", b"12345678");
+
+        let bytes = read_bounded_with_limit(&elf_path, &|path| File::open(path), 8).unwrap();
+
+        assert_eq!(bytes, b"12345678");
+        std::fs::remove_file(&elf_path).unwrap();
+    }
+
+    // Catches the sentinel read stopping at the limit: an input whose
+    // metadata reports no length, like a device or a file that grew after
+    // the check, must still be cut off and rejected one byte past the limit.
+    #[test]
+    #[cfg(unix)]
+    fn bounded_read_rejects_an_endless_input_past_the_limit() {
+        // `/dev/zero`はmetadata上0 byteだが、読めば際限なく0を返す。
+        let result = read_bounded_with_limit(Path::new("/dev/zero"), &|path| File::open(path), 8);
+
+        assert!(
+            matches!(result, Err(BoundedReadError::TooLarge)),
+            "{result:?}"
+        );
+    }
+
     // Catches reporting success or exiting zero when tagging the imported
     // bundle fails.
     #[test]
@@ -3344,6 +3423,56 @@ mod tests {
             RUNTIME_EXIT
         );
         assert!(!root.join("tags").exists());
+        assert!(!root.join("blobs").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Catches the multi-image build forgetting what it has already read: the
+    // 6 MiB limit covers the inputs together, so once they fill it the next
+    // input is rejected as too large before any later input is opened.
+    #[test]
+    fn multi_build_stops_reading_once_the_inputs_fill_the_limit() {
+        let root = temp_store_root("multi-build-budget");
+        let full = root.join("full");
+        let small = root.join("small");
+        let missing = root.join("missing");
+        File::create(&full)
+            .unwrap()
+            .set_len(MAX_BUNDLE_LEN)
+            .unwrap();
+        std::fs::write(&small, b"ELF").unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let code = real_main(
+            [
+                "image".into(),
+                "build-multi".into(),
+                "tasks".into(),
+                "--store".into(),
+                root.clone().into_os_string(),
+                "--image".into(),
+                "first".into(),
+                full.clone().into_os_string(),
+                "--image".into(),
+                "second".into(),
+                small.clone().into_os_string(),
+                "--image".into(),
+                "third".into(),
+                missing.clone().into_os_string(),
+            ],
+            &UnusedEnv,
+            &mut stdout,
+            &mut stderr,
+        );
+
+        assert_eq!(code, RUNTIME_EXIT);
+        assert!(stdout.is_empty());
+        // 3個目の不在に触れる前に、合計の上限超過で止まる。
+        assert_eq!(
+            String::from_utf8_lossy(&stderr),
+            "minictr: invalid MiniBundle: MiniBundle exceeds the 6 MiB payload limit\n"
+        );
         assert!(!root.join("blobs").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4119,6 +4248,71 @@ mod tests {
         fn version_output(&self) -> Result<String, QemuError> {
             self.output.clone()
         }
+    }
+
+    // Catches the real probe misreading how `--version` ended: a missing
+    // program must be Missing, a program that cannot start or does not
+    // succeed must be Failed with its exit status when it has one, and a
+    // successful run must hand back its stdout unchanged.
+    #[test]
+    #[cfg(unix)]
+    fn version_command_output_maps_how_the_command_ended() {
+        let shell = |script: &str| {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        assert_eq!(
+            version_command_output(&mut shell("echo 'QEMU emulator version 9.2.0'")),
+            Ok("QEMU emulator version 9.2.0\n".to_owned())
+        );
+        assert_eq!(
+            version_command_output(&mut shell("exit 3")),
+            Err(QemuError::Failed { status: Some(3) })
+        );
+        // signalで終わった子は終了codeを持たない。
+        assert_eq!(
+            version_command_output(&mut shell("kill -KILL $$")),
+            Err(QemuError::Failed { status: None })
+        );
+        let missing = DoctorScratch::missing("qemu");
+        assert_eq!(
+            version_command_output(&mut std::process::Command::new(&missing.path)),
+            Err(QemuError::Missing)
+        );
+        // directoryは実行できず、NotFound以外の理由で起動に失敗する。
+        assert_eq!(
+            version_command_output(&mut std::process::Command::new(std::env::temp_dir())),
+            Err(QemuError::Failed { status: None })
+        );
+    }
+
+    // Catches a doctor fix losing its host package command: the install and
+    // upgrade hints must spell out the same commands `cargo xtask setup`
+    // prints on this host.
+    #[test]
+    fn qemu_fixes_name_the_host_package_commands() {
+        let (install, upgrade) = if cfg!(target_os = "macos") {
+            ("brew install qemu", "brew upgrade qemu")
+        } else if cfg!(target_os = "linux") {
+            (
+                "sudo apt-get install qemu-system-misc",
+                "sudo apt-get update && sudo apt-get install qemu-system-misc",
+            )
+        } else {
+            (
+                "install a QEMU package that provides qemu-system-riscv64",
+                "upgrade the installed QEMU package",
+            )
+        };
+        assert_eq!(
+            qemu_failure(QemuError::Missing),
+            format!("qemu-system-riscv64 is not installed; fix: {install}")
+        );
+        assert_eq!(
+            qemu_failure(QemuError::TooOld(Version::new(8, 1, 0))),
+            format!("QEMU 8.1.0 is too old (8.2.0 or newer is required); fix: {upgrade}")
+        );
     }
 
     /// doctor fixture用の所有つき一時path。drop時にfileもdirectoryも消す。
@@ -5202,6 +5396,49 @@ mod tests {
             String::from_utf8_lossy(&stderr)
         );
         assert!(!root.join("absent-dir").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches atomic_write_file treating every open failure as a taken
+    // temporary name: a missing directory must report its own NotFound at
+    // once instead of exhausting the retries.
+    #[test]
+    fn atomic_write_reports_a_missing_directory_as_not_found() {
+        let root = temp_export_root("atomic-missing-dir");
+
+        let error = atomic_write_file(&root.join("absent").join("out.mcb"), b"bundle").unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Catches atomic_write_file giving up on a taken temporary name instead
+    // of trying the next one: leftover temporaries must neither block the
+    // write nor be overwritten.
+    #[test]
+    fn atomic_write_skips_temporary_names_that_already_exist() {
+        let root = temp_export_root("atomic-taken-temp");
+        let next = NEXT_EXPORT_FILE.load(Ordering::Relaxed);
+        // 並行する他のtestも番号を進めるため、続く16個をまとめて塞ぐ。
+        let taken: Vec<_> = (next..next + 16)
+            .map(|sequence| {
+                root.join(format!(
+                    ".minicontainer-export-{}-{sequence}",
+                    std::process::id()
+                ))
+            })
+            .collect();
+        for path in &taken {
+            std::fs::write(path, b"stale").unwrap();
+        }
+        let destination = root.join("out.mcb");
+
+        atomic_write_file(&destination, b"bundle").unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), b"bundle");
+        for path in &taken {
+            assert_eq!(std::fs::read(path).unwrap(), b"stale");
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
