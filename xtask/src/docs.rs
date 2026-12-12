@@ -1280,20 +1280,23 @@ mod tests {
             ("1.    ", 3),
             ("2)    ", 3),
         ] {
-            let temp = TestTree::new();
-            temp.write(
-                "README.md",
-                &format!(
-                    "{marker}\n{content_spaces}[missing](docs/continuation.md)\n",
-                    content_spaces = " ".repeat(content_indentation),
-                ),
-            );
+            // 内容列ちょうどと、その3桁先(まだ段落でコードではない)の両方で確かめる。
+            for extra in [0, 3] {
+                let temp = TestTree::new();
+                temp.write(
+                    "README.md",
+                    &format!(
+                        "{marker}\n{content_spaces}[missing](docs/continuation.md)\n",
+                        content_spaces = " ".repeat(content_indentation + extra),
+                    ),
+                );
 
-            assert_eq!(
-                check_local_links(temp.path()).unwrap_err().to_string(),
-                "README.md:2: missing local link destination docs/continuation.md",
-                "blank item {marker:?}",
-            );
+                assert_eq!(
+                    check_local_links(temp.path()).unwrap_err().to_string(),
+                    "README.md:2: missing local link destination docs/continuation.md",
+                    "blank item {marker:?} with {extra} extra spaces",
+                );
+            }
         }
     }
 
@@ -1334,6 +1337,28 @@ mod tests {
             temp.write("README.md", contents);
 
             assert_eq!(check_local_links(temp.path()), Ok(()));
+        }
+    }
+
+    // Catches a heading or thematic break that leaves the paragraph open:
+    // both end it, so a reference definition on the next line is a real
+    // definition whose destination must exist.
+    #[test]
+    fn headings_and_thematic_breaks_end_the_paragraph_before_a_definition() {
+        for separator in ["# Heading", "***", "---"] {
+            let temp = TestTree::new();
+            temp.write(
+                "README.md",
+                &format!(
+                    "Paragraph text\n{separator}\n[guide]: docs/missing.md\n\n[read it][guide]\n"
+                ),
+            );
+
+            assert_eq!(
+                check_local_links(temp.path()).unwrap_err().to_string(),
+                "README.md:3: missing local link destination docs/missing.md",
+                "{separator}"
+            );
         }
     }
 
@@ -1814,5 +1839,338 @@ mod tests {
         temp.write("target/generated/docs.md", "[missing](missing.md)\n");
 
         assert_eq!(check_local_links(temp.path()), Ok(()));
+    }
+
+    // Catches the URI scheme rule loosened to either half: RFC 3986 starts a
+    // scheme with a letter and continues it with letters, digits, `+`, `-`,
+    // or `.`, so a name that breaks either rule is a local path.
+    #[test]
+    fn uri_schemes_start_with_a_letter_and_use_only_scheme_characters() {
+        for destination in ["https://example.com", "mailto:a@b", "a+b-c.d:rest", "x:"] {
+            assert!(has_uri_scheme(destination), "{destination}");
+        }
+        for destination in ["1abc:x", "ab_c:x", ":x", "docs/guide.md", "./a:b.md"] {
+            assert!(!has_uri_scheme(destination), "{destination}");
+        }
+    }
+
+    // Catches a nested item's fence read against the outer item's column: the
+    // fence sits at the inner item's content column, so it opens a code block
+    // even while the inner paragraph is open, and the link inside is masked.
+    #[test]
+    fn a_fence_at_a_nested_items_content_column_masks_its_links() {
+        let temp = TestTree::new();
+        // バッククォートのfenceだと複数行のコードスパンとしても隠れてしまうので、
+        // fenceとしてだけ隠れる`~~~`を使う。
+        temp.write(
+            "README.md",
+            "- outer\n  - inner paragraph\n    ~~~\n    [ignored](docs/missing.md)\n    ~~~\n",
+        );
+
+        assert_eq!(check_local_links(temp.path()), Ok(()));
+    }
+
+    // Catches the block-quote marker's limits moved: up to three spaces may
+    // precede `>`, and `>` consumes one following space, so the first line
+    // holds indented code while the second holds a checked paragraph.
+    #[test]
+    fn block_quote_markers_allow_three_spaces_before_and_consume_one_after() {
+        let temp = TestTree::new();
+        temp.write("README.md", "   >     [ignored](docs/code.md)\n");
+        assert_eq!(check_local_links(temp.path()), Ok(()));
+
+        let temp = TestTree::new();
+        temp.write("README.md", ">    [missing](docs/missing.md)\n");
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing.md"
+        );
+    }
+
+    // Catches ordered-list detection that accepts either half of its rule: a
+    // marker is one to nine digits followed by `.` or `)`, so only then does
+    // the definition after it belong to a list item.
+    #[test]
+    fn ordered_list_markers_need_one_to_nine_digits_and_a_delimiter() {
+        for line in [
+            "2024  [guide]: docs/missing.md",
+            "1234567890. [guide]: docs/missing.md",
+        ] {
+            let temp = TestTree::new();
+            temp.write("README.md", &format!("{line}\n\n[read it][guide]\n"));
+
+            assert_eq!(check_local_links(temp.path()), Ok(()), "{line}");
+        }
+        for line in [
+            "1. [guide]: docs/missing.md",
+            "123456789) [guide]: docs/missing.md",
+        ] {
+            let temp = TestTree::new();
+            temp.write("README.md", &format!("{line}\n\n[read it][guide]\n"));
+
+            assert_eq!(
+                check_local_links(temp.path()).unwrap_err().to_string(),
+                "README.md:1: missing local link destination docs/missing.md",
+                "{line}"
+            );
+        }
+    }
+
+    // Catches a tab after a list marker rejected as padding: the tab starts
+    // the item's content, so the definition after it belongs to the item and
+    // its destination must exist.
+    #[test]
+    fn a_tab_after_a_list_marker_starts_the_item_content() {
+        for marker in ["-", "1.", "2)"] {
+            let temp = TestTree::new();
+            temp.write(
+                "README.md",
+                &format!("{marker}\t[guide]: docs/missing.md\n\n[read it][guide]\n"),
+            );
+
+            assert_eq!(
+                check_local_links(temp.path()).unwrap_err().to_string(),
+                "README.md:1: missing local link destination docs/missing.md",
+                "{marker:?}"
+            );
+        }
+    }
+
+    // Catches reference definitions that allow a fourth space of indentation,
+    // drop an angle destination's first character, keep escaping backslashes,
+    // miscount parentheses, accept an empty destination, or ignore text after
+    // the destination or title: each would define a link CommonMark does not,
+    // or misspell the one it does.
+    #[test]
+    fn reference_definitions_follow_the_commonmark_destination_rules() {
+        let defined = |destination: &str| Some(("g".to_owned(), destination.to_owned()));
+        for (line, expected) in [
+            ("[g]: docs/a.md", defined("docs/a.md")),
+            ("   [g]: docs/a.md", defined("docs/a.md")),
+            ("    [g]: docs/a.md", None),
+            // リストマーカーの後でも、内容が4桁字下げならコードになる。
+            ("-     [g]: docs/a.md", None),
+            ("[g]: <docs/a b.md>", defined("docs/a b.md")),
+            ("[g]: docs/a\\(b.md", defined("docs/a(b.md")),
+            ("[g]: docs/a(b).md", defined("docs/a(b).md")),
+            ("[g]: docs/a((b)c).md", defined("docs/a((b)c).md")),
+            ("[g]: docs/a)b.md", None),
+            ("[g]: docs/a(b.md", None),
+            ("[g]:", None),
+            ("[g]:   ", None),
+            ("[g]: docs/a.md \"Title\"", defined("docs/a.md")),
+            ("[g]: docs/a.md 'Title'", defined("docs/a.md")),
+            ("[g]: docs/a.md (Title)", defined("docs/a.md")),
+            ("[g]: docs/a.md \"Ti\\\"tle\"  ", defined("docs/a.md")),
+            ("[g]: docs/a.md trailing", None),
+            ("[g]: docs/a.md \"Title\" trailing", None),
+            ("[g]: docs/a.md \"unterminated", None),
+        ] {
+            assert_eq!(reference_definition(line), expected, "{line:?}");
+        }
+    }
+
+    // Catches a code span opened by an escaped backtick, or a two-backtick run
+    // closed by part of a longer run: neither is a code span, so the reference
+    // after the backtick is a real link whose destination must exist.
+    #[test]
+    fn escaped_or_unmatched_backticks_leave_references_visible() {
+        for line in ["\\` [guide] `", "Text before``[guide]````"] {
+            let temp = TestTree::new();
+            temp.write(
+                "README.md",
+                &format!("{line}\n\n[guide]: docs/missing.md\n"),
+            );
+
+            assert_eq!(
+                check_local_links(temp.path()).unwrap_err().to_string(),
+                "README.md:3: missing local link destination docs/missing.md",
+                "{line}"
+            );
+        }
+    }
+
+    // Catches the masking resuming inside a code span instead of after its
+    // closing run: that run would then pair with the next code span on the
+    // line and hide the link between the two spans.
+    #[test]
+    fn a_link_between_two_code_spans_is_checked() {
+        let temp = TestTree::new();
+        temp.write("README.md", "`a` [b](docs/missing.md) `c`\n");
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing.md"
+        );
+    }
+
+    // Catches an inline link opened by a lone `(` or a lone `]`: only `](`
+    // together starts a destination, so parentheses after other text and a
+    // bracket followed by a space are plain text.
+    #[test]
+    fn only_a_closing_bracket_right_before_a_parenthesis_opens_a_link() {
+        let temp = TestTree::new();
+        temp.write(
+            "README.md",
+            "Call f(docs/missing.md) or see [x] (docs/missing.md).\n",
+        );
+
+        assert_eq!(check_local_links(temp.path()), Ok(()));
+    }
+
+    // Catches whitespace after `](` kept in front of the destination, or a
+    // scan that stalls on it: CommonMark allows it, and the path starts after.
+    #[test]
+    fn whitespace_after_the_opening_parenthesis_precedes_the_destination() {
+        let temp = TestTree::new();
+        temp.write("README.md", "[guide](  docs/missing.md  \"Guide\")\n");
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing.md"
+        );
+    }
+
+    // Catches an angle-bracket destination read as a bare one: the brackets
+    // are not part of the path, and a space between them is.
+    #[test]
+    fn angle_bracket_destinations_drop_their_brackets() {
+        let temp = TestTree::new();
+        temp.write("README.md", "[guide](<docs/missing guide.md> \"Guide\")\n");
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing guide.md"
+        );
+    }
+
+    // Catches a backslash inside angle brackets kept as text, or a scan that
+    // stalls on it: `\>` puts a `>` into the path instead of closing it.
+    #[test]
+    fn an_escaped_angle_bracket_stays_inside_the_destination() {
+        let temp = TestTree::new();
+        temp.write("README.md", "[guide](<docs/missing\\>file.md>)\n");
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing>file.md"
+        );
+    }
+
+    // Catches nested parentheses that never balance again and so drop the
+    // link: `(en)` belongs to the path and the last `)` closes the link.
+    #[test]
+    fn balanced_parentheses_inside_a_bare_destination_are_part_of_the_path() {
+        let temp = TestTree::new();
+        temp.write("README.md", "[nested](docs/missing(en).md)\n");
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:1: missing local link destination docs/missing(en).md"
+        );
+    }
+
+    // Catches a title that drops the link it belongs to: with every title
+    // form, an escaped quote inside the title, or spaces before the closing
+    // `)`, the destination is still checked.
+    #[test]
+    fn links_with_any_title_form_still_check_their_destination() {
+        for line in [
+            "[a](docs/missing.md 'single')",
+            "[a](docs/missing.md (paren))",
+            "[a](docs/missing.md \"x\\\"y\")",
+            "[a](docs/missing.md \"spaced\" )",
+        ] {
+            let temp = TestTree::new();
+            temp.write("README.md", &format!("{line}\n"));
+
+            assert_eq!(
+                check_local_links(temp.path()).unwrap_err().to_string(),
+                "README.md:1: missing local link destination docs/missing.md",
+                "{line}"
+            );
+        }
+    }
+
+    // Catches the reference scan resuming inside an inline link: the `[` in
+    // the destination is part of the URL, so `see]` after the link is text
+    // even though a definition labelled `) see` exists.
+    #[test]
+    fn a_bracket_inside_a_destination_does_not_open_a_reference() {
+        let temp = TestTree::new();
+        temp.write(
+            "README.md",
+            "[a](https://example.com/x[) see]\n\n[) see]: docs/missing.md\n",
+        );
+
+        assert_eq!(check_local_links(temp.path()), Ok(()));
+    }
+
+    // Catches whitespace normalization that only holds when the reference and
+    // the definition space their labels alike: outer whitespace goes and each
+    // inner run becomes one space, so `[  Read  It  ]` names `read it`.
+    #[test]
+    fn reference_labels_drop_outer_whitespace_before_matching() {
+        let temp = TestTree::new();
+        temp.write(
+            "README.md",
+            "[guide][  Read  It  ]\n\n[read it]: docs/missing.md\n",
+        );
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:3: missing local link destination docs/missing.md"
+        );
+    }
+
+    // Catches an escaped `[` read as a reference, or an unclosed `[` that
+    // stalls the scan: the escaped bracket is text, and the scan moves past
+    // the unclosed one to the reference that follows it.
+    #[test]
+    fn escaped_and_unclosed_brackets_are_text_around_references() {
+        let temp = TestTree::new();
+        temp.write("README.md", "\\[guide]\n\n[guide]: docs/missing.md\n");
+        assert_eq!(check_local_links(temp.path()), Ok(()));
+
+        let temp = TestTree::new();
+        temp.write(
+            "README.md",
+            "[unclosed [guide]\n\n[guide]: docs/missing.md\n",
+        );
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:3: missing local link destination docs/missing.md"
+        );
+    }
+
+    // Catches a backslash inside a label losing its escape: `\]` belongs to
+    // the label rather than ending it, so the reference and the definition
+    // both name `a\]b` and the link resolves to the missing destination.
+    #[test]
+    fn escaped_closing_brackets_stay_inside_reference_labels() {
+        let temp = TestTree::new();
+        temp.write(
+            "README.md",
+            "[read it][a\\]b]\n\n[a\\]b]: docs/missing.md\n",
+        );
+
+        assert_eq!(
+            check_local_links(temp.path()).unwrap_err().to_string(),
+            "README.md:3: missing local link destination docs/missing.md"
+        );
+    }
+
+    // Catches the unescaping rule applied to any character before punctuation
+    // instead of only to a backslash: only `\` before punctuation is dropped,
+    // so `a!` keeps its letter and `a\b` keeps its backslash.
+    #[test]
+    fn only_a_backslash_before_punctuation_is_dropped_from_labels() {
+        for (label, normalized) in [("a!", "a!"), ("a\\!", "a!"), ("a\\b", "a\\b")] {
+            assert_eq!(
+                normalize_reference_label(label),
+                Some(normalized.to_owned()),
+                "{label:?}"
+            );
+        }
     }
 }
