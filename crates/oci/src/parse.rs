@@ -248,12 +248,11 @@ impl Parser<'_> {
 
     /// Parses four hexadecimal digits.
     fn parse_hex4(&mut self) -> Result<u32, OciError> {
-        if self.cursor + 4 > self.bytes.len() {
-            return Err(self.error("truncated unicode escape"));
-        }
         let mut value = 0u32;
         for _ in 0..4 {
-            let byte = self.next().expect("checked length");
+            let byte = self
+                .next()
+                .ok_or_else(|| self.error("truncated unicode escape"))?;
             let digit = (byte as char)
                 .to_digit(16)
                 .ok_or_else(|| self.error("bad unicode escape"))?;
@@ -367,6 +366,7 @@ mod tests {
     fn parses_values_and_skips_whitespace() {
         assert_eq!(parse_json(b"null"), Ok(JsonValue::Null));
         assert_eq!(parse_json(b"true"), Ok(JsonValue::Bool(true)));
+        assert_eq!(parse_json(b"false"), Ok(JsonValue::Bool(false)));
         assert_eq!(
             parse_json(b" \t\r\n42 "),
             Ok(JsonValue::Number("42".to_owned()))
@@ -439,6 +439,68 @@ mod tests {
     }
 
     #[test]
+    fn unescapes_every_short_escape() {
+        assert_eq!(
+            parse_json(br#""\/\b\f\n\r\t""#).unwrap(),
+            JsonValue::String("/\u{8}\u{c}\n\r\t".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_and_malformed_unicode_escapes() {
+        // A document that ends inside the four hex digits is an error, not a panic.
+        for document in [
+            &br#""\u"#[..],
+            br#""\u00"#,
+            br#""\u004"#,
+            br#""\ud83d\ude0"#,
+        ] {
+            assert!(
+                matches!(parse_json(document), Err(OciError::Json { .. })),
+                "{document:?}"
+            );
+        }
+        for document in [
+            &br#""\u00g1""#[..],
+            br#""\ude00""#,
+            br#""\ud83dx""#,
+            br#""\ud83d\u0041""#,
+        ] {
+            assert!(
+                matches!(parse_json(document), Err(OciError::Json { .. })),
+                "{document:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_number_literals_with_the_full_grammar() {
+        for raw in [
+            "0", "-0", "-12", "0.5", "1.25", "1e3", "1E+3", "2e-3", "-1.5e10",
+        ] {
+            assert_eq!(
+                parse_json(raw.as_bytes()),
+                Ok(JsonValue::Number(raw.to_owned())),
+                "{raw}"
+            );
+        }
+        // Inside a container a literal ends at the first byte outside the grammar.
+        assert_eq!(
+            parse_json(b"[-1.5e+2,0]"),
+            Ok(JsonValue::Array(vec![
+                JsonValue::Number("-1.5e+2".to_owned()),
+                JsonValue::Number("0".to_owned()),
+            ]))
+        );
+        for raw in ["-", "01", "1.", ".5", "1e", "1e+", "--1", "+1", "1.e3"] {
+            assert!(
+                matches!(parse_json(raw.as_bytes()), Err(OciError::Json { .. })),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn sizes_accept_plain_integers_only() {
         assert_eq!(JsonValue::Number("0".to_owned()).as_u64(), Some(0));
         assert_eq!(
@@ -453,11 +515,19 @@ mod tests {
 
     #[test]
     fn rejects_deep_nesting() {
-        let deep = format!("{}{}{}", "[".repeat(65), "1", "]".repeat(65));
-        assert!(matches!(
-            parse_json(deep.as_bytes()),
-            Err(OciError::Json { .. })
-        ));
+        let arrays = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let objects = |depth: usize| format!("{}1{}", "{\"a\":".repeat(depth), "}".repeat(depth));
+        // The innermost value of 64 nested containers sits at the depth limit.
+        // Arrays and objects count the same way.
+        for nested in [arrays(64), objects(64)] {
+            assert!(parse_json(nested.as_bytes()).is_ok(), "{nested}");
+        }
+        for nested in [arrays(65), objects(65)] {
+            assert!(
+                matches!(parse_json(nested.as_bytes()), Err(OciError::Json { .. })),
+                "{nested}"
+            );
+        }
         let shallow = format!("{}{}{}", "[".repeat(8), "1", "]".repeat(8));
         assert!(parse_json(shallow.as_bytes()).is_ok());
     }

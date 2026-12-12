@@ -2,7 +2,7 @@
 //!
 //! The byte rules follow `docs/reference/minibundle-oci-mapping.md`: fixed
 //! key order, `,` and `:` separators without whitespace, no trailing newline,
-//! and pinned string escaping. Import-side parsing arrives with #17.
+//! and pinned string escaping. Import-side parsing lives in `parse.rs`.
 
 use crate::{
     ARCHITECTURE, MEDIA_TYPE_CONFIG, MEDIA_TYPE_INDEX, MEDIA_TYPE_LAYER, MEDIA_TYPE_MANIFEST, OS,
