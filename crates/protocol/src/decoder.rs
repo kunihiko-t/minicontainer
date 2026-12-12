@@ -1,4 +1,4 @@
-use minios_abi::control::{FRAME_HEADER_LEN, FRAME_MAX_PAYLOAD_LEN, FrameHeader, FrameKind};
+use minios_abi::control::{FRAME_HEADER_LEN, FrameHeader, FrameKind};
 
 use crate::ProtocolError;
 
@@ -85,14 +85,15 @@ impl Decoder {
 
 /// host→guestのframeをcanonical bytesへ組み立てる。
 ///
-/// `payload`がABIの上限を超えるときは`None`を返す。呼び出し側がchunkへ
-/// 分ける責任を持つ (例: `STDIN`はguestのstaging上限である4 KiB以下)。
+/// 受信側と同じABIの`FrameHeader::decode`が拒否する長さなら`None`を返す。
+/// 全kindに共通の64 KiB、`STDIN`のguest staging上限である4 KiB、READYや
+/// EXITの固定長がこれに当たる。上限を超える入力をchunkへ分けるのは
+/// 呼び出し側の責任である。
 pub fn encode_frame(kind: FrameKind, payload: &[u8]) -> Option<Vec<u8>> {
     let payload_len = u32::try_from(payload.len()).ok()?;
-    if payload_len > FRAME_MAX_PAYLOAD_LEN {
-        return None;
-    }
-    let mut bytes = FrameHeader { kind, payload_len }.encode().to_vec();
+    let header = FrameHeader { kind, payload_len }.encode();
+    FrameHeader::decode(&header).ok()?;
+    let mut bytes = header.to_vec();
     bytes.extend_from_slice(payload);
     Some(bytes)
 }
@@ -100,7 +101,10 @@ pub fn encode_frame(kind: FrameKind, payload: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{Decoder, Frame};
-    use minios_abi::control::{FrameKind, ReadyPayload};
+    use minios_abi::{
+        control::{FRAME_HEADER_LEN, FRAME_MAX_PAYLOAD_LEN, FrameKind, ReadyPayload},
+        syscall::MAX_READ_LEN,
+    };
 
     // Production break caught: retaining only the current UART chunk instead of
     // buffering it loses a frame split at any byte boundary.
@@ -160,6 +164,33 @@ mod tests {
             let mut frames = decoder.push(&encoded[..split]).unwrap();
             frames.extend(decoder.push(&encoded[split..]).unwrap());
             assert_eq!(frames, expected, "split at byte {split}");
+        }
+    }
+
+    // Catches the completeness check counting the bytes of frames already
+    // taken from the buffer: a second frame still missing its tail must wait
+    // for the next push, wherever the transport splits the two frames.
+    #[test]
+    fn decodes_two_frames_at_every_two_chunk_split_point() {
+        let mut encoded = encode_test_frame(FrameKind::Stdout, b"first");
+        encoded.extend_from_slice(&encode_test_frame(FrameKind::Stderr, b"second"));
+        let expected = vec![
+            Frame {
+                kind: FrameKind::Stdout,
+                payload: b"first".to_vec(),
+            },
+            Frame {
+                kind: FrameKind::Stderr,
+                payload: b"second".to_vec(),
+            },
+        ];
+
+        for split in 0..=encoded.len() {
+            let mut decoder = Decoder::new();
+            let mut frames = decoder.push(&encoded[..split]).unwrap();
+            frames.extend(decoder.push(&encoded[split..]).unwrap());
+            assert_eq!(frames, expected, "split at byte {split}");
+            assert_eq!(decoder.finish(), Ok(()), "split at byte {split}");
         }
     }
 
@@ -425,6 +456,29 @@ mod tests {
                 payload: b"hi".to_vec(),
             }]
         );
+    }
+
+    // Catches the encoder building a frame that the guest's decoder rejects:
+    // the same ABI checks bound every kind at 64 KiB, Stdin at the 4 KiB
+    // kernel staging, and Ready at its fixed payload length. Each limit
+    // itself still encodes and decodes back.
+    #[test]
+    fn encode_frame_refuses_frames_the_abi_decoder_rejects() {
+        for (kind, limit) in [
+            (FrameKind::Stdin, MAX_READ_LEN),
+            (FrameKind::Stdout, FRAME_MAX_PAYLOAD_LEN as usize),
+        ] {
+            let payload = vec![0x5a; limit];
+            let frame = super::encode_frame(kind, &payload).unwrap();
+            assert_eq!(frame.len(), FRAME_HEADER_LEN + limit);
+            assert_eq!(
+                Decoder::new().push(&frame).unwrap(),
+                vec![Frame { kind, payload }]
+            );
+            assert_eq!(super::encode_frame(kind, &vec![0x5a; limit + 1]), None);
+        }
+        assert!(super::encode_frame(FrameKind::Ready, &[1, 0, 0, 0]).is_some());
+        assert_eq!(super::encode_frame(FrameKind::Ready, &[1, 0, 0]), None);
     }
 
     // Catches treating EOF with a partial header or payload as a valid stream,
