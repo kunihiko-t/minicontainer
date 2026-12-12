@@ -93,7 +93,7 @@ minictr: process pid=1 code=42
 ```
 
 CLI全体の終了codeは、PID順で最初の非zero codeである。ここではPID 0の70になる。
-foregroundでのみ実行でき、manifest v2の`--detach`は起動前に拒否される。
+`run --detach`と`start`でも起動できる。detached実行はPID別の結果を集約しない。
 より詳しい契約は[複数task実行](../../docs/reference/multi-task.md)を参照する。
 
 ## 回収と既存v1経路

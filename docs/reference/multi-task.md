@@ -1,4 +1,4 @@
-# 複数taskのforeground実行
+# 複数taskの実行
 
 CLIと候補kernelのビルドから正常2task・fault分離まで実行する手順は
 [複数taskのサンプル](../../examples/multi-task/README.md)を参照する。
@@ -20,10 +20,26 @@ ELF領域先頭からの相対offsetを生成する。import時にもELF範囲�
 出力上限1 MiBにはPID結果のwire payload 8 bytesずつも含め、結果数による無制限な蓄積を防ぐ。
 stdin/EOFとdeadline、signal、process・一時fileの回収は既存foreground経路を使う。
 
-detached実行は起動前に拒否する。`image build-multi TAG --image NAME ELF ...`で複数imageを構築できる。
+`image build-multi TAG --image NAME ELF ...`で複数imageを構築できる。
 引数の所属と入力規則は[CLI手順](../guide/09-minictr-run.md#複数imageのbundleを構築する)を参照する。
 `image inspect`のname/argsとOCI configは先頭imageの情報を使い、bundle layer自体は全imageのbytesを保持する。
 OCI configから複数taskの構造を復元する契約は設けない。
+
+## detached実行と監視起動
+
+`minictr run --detach`と`minictr start`もmanifest v2のbundleを受け付ける。
+どちらもforeground実行と同じく、ABI minor 2以上の`Ready`を起動完了の条件とする。
+minorが足りないguestは起動失敗として125で終わり、stdoutへinstance IDも記録IDも出さない。
+
+detached実行は`Ready`を確かめた時点で`i-<pid>`を返し、以後のUARTを読まないため、PID別の結果を集約しない。
+全taskが終わるとkernelがQEMUを止め、`ps`の行はstaleになり、`stop`で回収する。
+
+`start`の監視役はforeground実行と同じくUARTを最後まで読み、全初期PIDの`ProcExit`を必須とする。
+記録のCODEはPID順で最初の非zero codeであり、`status --wait`はこの値を返す。
+保存logは全taskの共有stdout/stderrであり、`logs`はtask別に分けない。
+
+通常の`cargo xtask check`は、リリースkernelで2つのhello taskを持つbundleを`start`し、`status --wait`の42と2 task分の保存logを確かめる。
+同じbundleを`run --detach`で起動し、stale行を`stop`で回収できることも確かめる。
 
 ## 選択したMiniOSでの検証
 

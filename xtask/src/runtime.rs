@@ -703,6 +703,18 @@ fn run_revision_e2e(
         detached_exit.elapsed.as_secs_f64()
     ));
 
+    log(
+        "e2e: multi detached exit path (a detached manifest v2 run leaves a stale row; stop collects it)",
+    );
+    let multi_detached = run_multi_detached_exit_path(&minictr, &kernel)?;
+    log(&format!(
+        "e2e: multi detached exit path passed (minictr pid={}, qemu before={:?} after={:?}, elapsed={:.1}s)",
+        multi_detached.minictr_pid,
+        multi_detached.qemu_before,
+        multi_detached.qemu_after,
+        multi_detached.elapsed.as_secs_f64()
+    ));
+
     log("e2e: stdin echo path (piped bytes echo back, EOF exits 42)");
     let echoed = run_stdin_echo_path(&minictr, &kernel, workspace)?;
     log(&format!(
@@ -714,6 +726,8 @@ fn run_revision_e2e(
     ));
 
     run_supervised_startup_failures(&minictr)?;
+    run_supervised_multi(&minictr, &kernel)?;
+    log("e2e: manifest v2の監視起動・status --waitの終了code 42・2 task分の保存log成功");
     run_supervised_cli(&minictr, &kernel, workspace)?;
     log(
         "e2e: 監視CLIの再接続・保存logの表示・記録の一覧と削除・短命guest・timeout・記録IDでのstop・signal・監視役喪失と手動回収成功",
@@ -796,41 +810,90 @@ fn run_supervised_startup_failures(minictr: &Path) -> Result<(), E2EError> {
         }
         check_case_leftovers(&before, &payloads, store, &root)?;
     }
-    // v2は監視役をspawnする前に拒否する。
+    Ok(())
+}
+
+/// manifest v2のbundleを`start`で監視起動し、別processの`status --wait`と
+/// `logs`で保存結果を読む。2つのtaskはともに42で終わるため、PID順で最初の
+/// 非zero codeである42が記録の終了codeになる。
+fn run_supervised_multi(minictr: &Path, kernel: &Path) -> Result<(), E2EError> {
+    let problem = |message: String| E2EError::Store(format!("supervised multi: {message}"));
     let before = qemu_pids()?;
     let payloads = payload_temp_leftovers();
-    let elf = hello_elf_bytes();
-    let bundle = minicontainer_bundle::build_multi(&[
-        minicontainer_bundle::ImageSpec {
-            name: "one",
-            args: &[],
-            elf: &elf,
-        },
-        minicontainer_bundle::ImageSpec {
-            name: "two",
-            args: &[],
-            elf: &elf,
-        },
-    ])
-    .map_err(|e| problem(e.to_string()))?;
-    let store = TempStore::with_bundle(&bundle)?;
+    let store = TempStore::with_bundle(&multi_hello_bundle()?)?;
     let root = store.path.clone();
-    let args = [
-        OsString::from("start"),
-        OsString::from("--store"),
-        root.as_os_str().to_owned(),
-        OsString::from(E2E_IMAGE),
-    ];
-    let result = run_with_timeout(minictr, &args, None, &[], COMMAND_TIMEOUT)?;
-    if result.status.code() != Some(125)
-        || !result.stdout.is_empty()
-        || root.join("results").exists()
-        || root.join("run").exists()
-    {
-        return Err(problem("v2拒否前に監視副作用がある".into()));
-    }
-    check_case_leftovers(&before, &payloads, store, &root)?;
-    Ok(())
+    let args = |verb: &str, extra: &[&OsStr]| -> Vec<OsString> {
+        let mut values = vec![
+            OsString::from(verb),
+            OsString::from("--store"),
+            root.as_os_str().to_owned(),
+        ];
+        values.extend(extra.iter().map(|value| value.to_os_string()));
+        values
+    };
+    let verification = (|| -> Result<(), E2EError> {
+        let started = run_checked(
+            minictr,
+            &args(
+                "start",
+                &[
+                    OsStr::new("--kernel"),
+                    kernel.as_os_str(),
+                    OsStr::new("--timeout-ms"),
+                    OsStr::new("10000"),
+                    OsStr::new(E2E_IMAGE),
+                ],
+            ),
+            None,
+            &[],
+            COMMAND_TIMEOUT,
+        )?;
+        let id = std::str::from_utf8(&started)
+            .map_err(|e| problem(e.to_string()))?
+            .trim()
+            .to_owned();
+        if !id.starts_with("r-") {
+            return Err(problem(format!("起動IDが不正: {id}")));
+        }
+        let status = run_with_timeout(
+            minictr,
+            &args(
+                "status",
+                &[
+                    OsStr::new("--wait"),
+                    OsStr::new("--timeout-ms"),
+                    OsStr::new("12000"),
+                    OsStr::new(&id),
+                ],
+            ),
+            None,
+            &[],
+            COMMAND_TIMEOUT,
+        )?;
+        if status.status.code() != Some(E2E_EXIT_CODE)
+            || !status.stdout.starts_with(b"exited\t42\t")
+        {
+            return Err(problem(format!("v2の保存結果が不正: {status:?}")));
+        }
+        let logs = run_with_timeout(
+            minictr,
+            &args("logs", &[OsStr::new(&id)]),
+            None,
+            &[],
+            COMMAND_TIMEOUT,
+        )?;
+        if logs.status.code() != Some(0)
+            || logs.stdout != [E2E_STDOUT, E2E_STDOUT].concat()
+            || logs.stderr != [E2E_STDERR, E2E_STDERR].concat()
+        {
+            return Err(problem(format!("v2の保存logが不正: {logs:?}")));
+        }
+        Ok(())
+    })();
+    // 検証の失敗を残骸の検査より先に報告する。
+    let leftovers = check_case_leftovers(&before, &payloads, store, &root);
+    verification?;
+    leftovers.map(|_| ())
 }
 
 /// 実CLIを別processから再接続し、保存結果と旧state回収を確認する。
@@ -1589,6 +1652,28 @@ fn prepare_store(elf: &[u8]) -> Result<TempStore, E2EError> {
 /// 決定的なhello MiniBundle bytesを作る。
 fn hello_bundle_bytes(elf: &[u8]) -> Result<Vec<u8>, E2EError> {
     bundle_bytes(E2E_IMAGE, elf)
+}
+
+/// hello guestを2つ並べたmanifest v2のMiniBundle bytesを作る。
+///
+/// 2つのtaskはどちらも`E2E_STDOUT`と`E2E_STDERR`を1回のwriteで出して42で
+/// 終わる。同じbytesを出すため、hartでの実行順にかかわらず共有streamは各
+/// 出力の2回分になる。
+fn multi_hello_bundle() -> Result<Vec<u8>, E2EError> {
+    let elf = hello_elf_bytes();
+    minicontainer_bundle::build_multi(&[
+        minicontainer_bundle::ImageSpec {
+            name: "one",
+            args: &[],
+            elf: &elf,
+        },
+        minicontainer_bundle::ImageSpec {
+            name: "two",
+            args: &[],
+            elf: &elf,
+        },
+    ])
+    .map_err(|error| E2EError::Store(error.to_string()))
 }
 
 /// manifest名`name`の決定的なMiniBundle bytesを作る。
@@ -2575,6 +2660,23 @@ fn run_detached_exit_path(
     }
     let store = TempStore::empty();
     run_image_build(minictr, &store.path, &elf)?;
+    detached_exit_case(minictr, kernel, store)
+}
+
+/// manifest v2の`run --detach`。2つのhello imageがともに終わるとkernelが
+/// QEMUを止め、v1と同じくstale行を`stop`で回収できる。
+fn run_multi_detached_exit_path(minictr: &Path, kernel: &Path) -> Result<CaseReport, E2EError> {
+    let store = TempStore::with_bundle(&multi_hello_bundle()?)?;
+    detached_exit_case(minictr, kernel, store)
+}
+
+/// `store`の`E2E_IMAGE`をdetachedで起動し、guestの終了でstaleになった行を
+/// `stop`で回収する。storeはこの関数が消す。
+fn detached_exit_case(
+    minictr: &Path,
+    kernel: &Path,
+    store: TempStore,
+) -> Result<CaseReport, E2EError> {
     let store_path = store.path.clone();
     let qemu_before = qemu_pids()?;
     let payload_before = payload_temp_leftovers();
