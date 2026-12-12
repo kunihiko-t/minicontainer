@@ -378,6 +378,16 @@ impl RunRecords {
 
     /// QEMU stateへの関連を読む。基盤のみで保存した旧記録には存在しない。
     pub fn instance(&self, id: &str) -> io::Result<Option<String>> {
+        Ok(self
+            .linked_instance(id)?
+            .map(|state| format!("i-{}", state.pid)))
+    }
+
+    /// 記録が起動したQEMUについて、登録時に保存したstateを読む。QEMUの生死も
+    /// 現bootかどうかも問わないため、確定した記録や監視役を失った記録でも返す。
+    /// `record list`のIMAGE列とAGE列はこのstateから作る。基盤のみで保存した
+    /// 旧記録と、QEMUを登録する前に終わった記録には存在しない。
+    pub fn linked_instance(&self, id: &str) -> io::Result<Option<InstanceState>> {
         self.observe(id)?;
         let path = self.directory(id)?.join("instance");
         let bytes = match bounded_file(&path, 2048) {
@@ -385,8 +395,7 @@ impl RunRecords {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let state = linked_state(&bytes)?;
-        Ok(Some(format!("i-{}", state.pid)))
+        linked_state(&bytes).map(Some)
     }
 
     /// 現boot・登録state・process identityが一致する停止用リンクだけを返す。
@@ -405,15 +414,15 @@ impl RunRecords {
     /// stateは返さない。processの生死は問わないため、QEMUが終わって
     /// 回収されずに残ったstateも返す。
     pub fn registered_instance(&self, id: &str) -> io::Result<Option<(String, InstanceState)>> {
-        let Some(instance) = self.instance(id)? else {
+        let Some(saved) = self.linked_instance(id)? else {
             return Ok(None);
         };
+        let instance = format!("i-{}", saved.pid);
         let root = self.directory(id)?;
         let snapshot = Snapshot::decode(&bounded_file(&root.join("snapshot"), MAX_RECORD)?)?;
         if boot_identity().ok().as_ref() != Some(&snapshot.boot) {
             return Ok(None);
         }
-        let saved = linked_state(&bounded_file(&root.join("instance"), 2048)?)?;
         let state_path = self
             .root
             .parent()
@@ -995,6 +1004,7 @@ mod tests {
         let records = RunRecords::open(&temp.0).unwrap();
         let mut run = records.begin().unwrap();
         assert_eq!(records.instance(run.id()).unwrap(), None);
+        assert_eq!(records.linked_instance(run.id()).unwrap(), None);
         let identity = InstanceState {
             pid: 123,
             token: 99,
@@ -1009,6 +1019,10 @@ mod tests {
             records.instance(run.id()).unwrap().as_deref(),
             Some("i-123")
         );
+        assert_eq!(
+            records.linked_instance(run.id()).unwrap(),
+            Some(identity.clone())
+        );
         let link = run.root.join("instance");
         assert_eq!(
             fs::metadata(&link).unwrap().permissions().mode() & 0o777,
@@ -1016,9 +1030,48 @@ mod tests {
         );
         fs::write(&link, vec![b'x'; 2049]).unwrap();
         assert!(records.instance(run.id()).is_err());
+        assert!(records.linked_instance(run.id()).is_err());
+        // owner専用で読めても、中身がstateでないリンクは無いことにしない。
+        atomic_record_file(
+            &run.root,
+            "instance",
+            b"minicontainer-instance-link-v1\nbroken\n",
+        )
+        .unwrap();
+        assert!(records.instance(run.id()).is_err());
+        assert!(records.linked_instance(run.id()).is_err());
         fs::remove_file(&link).unwrap();
         symlink("snapshot", &link).unwrap();
         assert!(records.instance(run.id()).is_err());
+        assert!(records.linked_instance(run.id()).is_err());
+    }
+
+    // 確定した記録も、登録時に保存したstateを`record list`へ渡せる。
+    // 停止用リンクとしては返さない。
+    #[test]
+    fn a_finished_record_keeps_its_linked_state() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let state = InstanceState {
+            pid: 123,
+            token: 99,
+            comm: "qemu".into(),
+            image: "hello".into(),
+            started: 7,
+            payload: PathBuf::from("/tmp/minicontainer-run-test"),
+        };
+        run.registered("i-123", &state).unwrap();
+        // 実際の登録はstateを`run/`へ書くので、停止用リンクの検査にはdirectoryが要る。
+        private_directory(&temp.0.join("run")).unwrap();
+        let id = finish(run);
+        assert!(matches!(
+            records.observe(&id).unwrap(),
+            RecordedObservation::Finished(_)
+        ));
+        assert_eq!(records.linked_instance(&id).unwrap(), Some(state));
+        assert_eq!(records.active_instance(&id).unwrap(), None);
+        assert_eq!(records.registered_instance(&id).unwrap(), None);
     }
 
     #[test]
@@ -1185,7 +1238,11 @@ mod tests {
 
     /// QEMUを起動せずに、確定済みの記録を作る。
     fn finished(records: &RunRecords) -> String {
-        let mut run = records.begin().unwrap();
+        finish(records.begin().unwrap())
+    }
+
+    /// QEMUを起動せずに、`run`の結果を終了code 0で確定させる。
+    fn finish(mut run: RecordedRun) -> String {
         run.snapshot.result = Some(RecordedExit::Guest {
             code: 0,
             process_exits: Vec::new(),

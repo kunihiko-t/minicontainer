@@ -439,9 +439,11 @@ fn columns(observation: &RecordedObservation) -> (&'static str, String) {
     }
 }
 
-/// storeの監視記録を`RECORD STATE CODE INSTANCE`の表で一覧する。
+/// storeの監視記録を`RECORD STATE CODE INSTANCE IMAGE AGE`の表で一覧する。
 ///
-/// 各行の判定は`status`と同じである。読めない記録は`corrupt`、削除が途中で
+/// STATE・CODE・INSTANCEの判定は`status`と同じである。IMAGEとAGEは記録が
+/// QEMUを登録したときに保存したstateから作り、確定した記録でも出す。
+/// 登録の無い記録ではどちらも`-`になる。読めない記録は`corrupt`、削除が途中で
 /// 止まった記録は`removing`として出して一覧を続け、一覧の途中で削除された
 /// 記録は出さない。表を組み立て終えてから書くため、`results/`を読めないとき
 /// に表が途中まで出ることはない。
@@ -452,24 +454,36 @@ pub fn record_list(
 ) -> i32 {
     let table = (|| -> io::Result<String> {
         let records = RunRecords::open(&args.store)?;
-        let mut table = String::from("RECORD\tSTATE\tCODE\tINSTANCE\n");
+        let now = unix_now();
+        let mut table = String::from("RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n");
         for entry in records.list()? {
             let row = match &entry {
                 RecordEntry::Record(id) => {
-                    let observed = records
-                        .observe(id)
-                        .and_then(|observation| Ok((observation, records.active_instance(id)?)));
+                    let observed = records.observe(id).and_then(|observation| {
+                        Ok((
+                            observation,
+                            records.active_instance(id)?,
+                            records.linked_instance(id)?,
+                        ))
+                    });
                     match observed {
-                        Ok((observation, instance)) => {
+                        Ok((observation, instance, linked)) => {
                             let (state, code) = columns(&observation);
                             let instance = instance.unwrap_or_else(|| "-".into());
-                            format!("{id}\t{state}\t{code}\t{instance}")
+                            let (image, age) = linked.map_or_else(
+                                || ("-".into(), "-".into()),
+                                |linked| {
+                                    let age = format_age(now.saturating_sub(linked.started));
+                                    (linked.image, age)
+                                },
+                            );
+                            format!("{id}\t{state}\t{code}\t{instance}\t{image}\t{age}")
                         }
                         Err(_) if !records.contains(id) => continue,
-                        Err(_) => format!("{id}\tcorrupt\t-\t-"),
+                        Err(_) => format!("{id}\tcorrupt\t-\t-\t-\t-"),
                     }
                 }
-                RecordEntry::Removing(id) => format!("{id}\tremoving\t-\t-"),
+                RecordEntry::Removing(id) => format!("{id}\tremoving\t-\t-\t-\t-"),
             };
             table.push_str(&row);
             table.push('\n');
@@ -803,6 +817,9 @@ mod tests {
     use super::*;
     use minicontainer_runtime::RecordedRun;
     use std::{cell::RefCell, rc::Rc};
+
+    /// `record list`のheader行。
+    const LIST_HEADER: &str = "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n";
 
     /// `logs`と`record`の検査用store。dropで丸ごと消す。
     struct LogStore(PathBuf);
@@ -1226,28 +1243,50 @@ mod tests {
     fn record_list_shows_status_columns_and_marks_unreadable_records() {
         let store = LogStore::new("list");
         let records = RunRecords::open(&store.0).unwrap();
-        assert_eq!(store.list(), (0, "RECORD\tSTATE\tCODE\tINSTANCE\n".into()));
+        assert_eq!(store.list(), (0, LIST_HEADER.into()));
 
         let running = records.begin().unwrap();
         let abandoned = records.begin().unwrap().id().to_owned();
         let broken = records.begin().unwrap().id().to_owned();
+        // QEMUを登録した記録は、監視役を失った後も登録時のimageと経過時間を
+        // 出す。実在しないpidのstateなので停止用リンクは無く、INSTANCEは`-`。
+        InstanceDir::open(&store.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let state = minicontainer_runtime::InstanceState {
+            pid: 4_294_967_294,
+            token: 1,
+            comm: "dead".into(),
+            image: "hello".into(),
+            started: unix_now() - 300,
+            payload: std::env::temp_dir().join("minicontainer-run-list"),
+        };
+        run.registered("i-4294967294", &state).unwrap();
+        let linked = run.id().to_owned();
+        drop(run);
+        let broken_link = records.begin().unwrap().id().to_owned();
         let results = store.0.join("results");
         std::fs::write(results.join(&broken).join("snapshot"), b"broken").unwrap();
+        // 権限の検査を通り、中身の解析で失敗するリンクにする。
+        let link = results.join(&broken_link).join("instance");
+        std::fs::write(&link, b"minicontainer-instance-link-v1\nbroken\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         std::fs::create_dir(results.join("notes")).unwrap();
         std::fs::create_dir(results.join(".removing-r-1-2-3")).unwrap();
         let mut rows = [
-            format!("{}\trunning\t-\t-", running.id()),
-            format!("{abandoned}\tunknown\t-\t-"),
-            format!("{broken}\tcorrupt\t-\t-"),
-            "r-1-2-3\tremoving\t-\t-".to_owned(),
+            format!("{}\trunning\t-\t-\t-\t-", running.id()),
+            format!("{abandoned}\tunknown\t-\t-\t-\t-"),
+            format!("{linked}\tunknown\t-\t-\thello\t5m"),
+            format!("{broken}\tcorrupt\t-\t-\t-\t-"),
+            format!("{broken_link}\tcorrupt\t-\t-\t-\t-"),
+            "r-1-2-3\tremoving\t-\t-\t-\t-".to_owned(),
         ];
         rows.sort();
         let (code, table) = store.list();
         assert_eq!(code, 0);
-        assert_eq!(
-            table,
-            format!("RECORD\tSTATE\tCODE\tINSTANCE\n{}\n", rows.join("\n"))
-        );
+        assert_eq!(table, format!("{LIST_HEADER}{}\n", rows.join("\n")));
     }
 
     #[test]
@@ -1268,7 +1307,7 @@ mod tests {
         let (code, out, err) = store.remove(&id);
         assert_eq!((code, out), (0, format!("{id} removed\n").into_bytes()));
         assert!(err.is_empty());
-        assert_eq!(store.list(), (0, "RECORD\tSTATE\tCODE\tINSTANCE\n".into()));
+        assert_eq!(store.list(), (0, LIST_HEADER.into()));
 
         // 既に無い記録の削除は読取失敗として扱う。
         let (code, out, _) = store.remove(&id);
@@ -1333,7 +1372,7 @@ mod tests {
             store.prune(true),
             (0, format!("{id} removed\n"), String::new())
         );
-        assert_eq!(store.list(), (0, "RECORD\tSTATE\tCODE\tINSTANCE\n".into()));
+        assert_eq!(store.list(), (0, LIST_HEADER.into()));
     }
 
     #[test]
