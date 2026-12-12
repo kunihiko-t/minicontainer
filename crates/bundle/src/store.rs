@@ -271,13 +271,21 @@ fn read_store_file_up_to(
     if file.metadata()?.len() > max_len_u64 {
         return Ok(None);
     }
+    read_bounded(&mut file, max_len)
+}
+
+/// Reads into a buffer of exactly `max_len + 1` bytes, so memory stays
+/// bounded even if the source grows; filling the extra sentinel byte
+/// means the source holds more than `max_len` and returns `None`. A read
+/// interrupted by a signal is retried.
+fn read_bounded(reader: &mut impl Read, max_len: usize) -> Result<Option<Vec<u8>>, StoreError> {
     let sentinel_len = max_len
         .checked_add(1)
         .ok_or(StoreError::Bundle(BundleError::LengthOverflow))?;
     let mut bytes = vec![0; sentinel_len];
     let mut bytes_read = 0;
     loop {
-        match file.read(&mut bytes[bytes_read..]) {
+        match reader.read(&mut bytes[bytes_read..]) {
             Ok(0) => {
                 bytes.truncate(bytes_read);
                 return Ok(Some(bytes));
@@ -1435,5 +1443,171 @@ mod tests {
         fs::write(home.path().join("tags/corrupt"), [b'a'; 65]).unwrap();
 
         assert!(matches!(store.list_tags(), Err(StoreError::TagTooLarge)));
+    }
+
+    /// Returns one scripted result per `read` call, then end of file.
+    struct ScriptedReader {
+        steps: std::collections::VecDeque<std::io::Result<&'static [u8]>>,
+    }
+
+    impl ScriptedReader {
+        fn new(steps: Vec<std::io::Result<&'static [u8]>>) -> Self {
+            Self {
+                steps: steps.into(),
+            }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let chunk = self.steps.pop_front().unwrap_or(Ok(&[]))?;
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    // Production break caught: a read interrupted by a signal fails the
+    // store read instead of being retried.
+    #[test]
+    fn bounded_reads_retry_interrupted_reads() {
+        let mut reader = ScriptedReader::new(vec![
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(b"ab"),
+            Err(std::io::ErrorKind::Interrupted.into()),
+            Ok(b"c"),
+        ]);
+
+        assert_eq!(read_bounded(&mut reader, 8).unwrap(), Some(b"abc".to_vec()));
+    }
+
+    // Production break caught: a failed read is retried, and the store
+    // returns the bytes before it as if the file had ended there.
+    #[test]
+    fn bounded_reads_return_errors_other_than_interrupted() {
+        let mut reader = ScriptedReader::new(vec![
+            Ok(b"ab"),
+            Err(std::io::ErrorKind::PermissionDenied.into()),
+        ]);
+
+        assert!(matches!(
+            read_bounded(&mut reader, 8),
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    // Production break caught: blob removal follows a blob name that is a
+    // symlink to another blob inside the store and deletes that blob.
+    #[cfg(unix)]
+    #[test]
+    fn remove_blob_refuses_a_symlink_to_another_blob() {
+        use std::os::unix::fs::symlink;
+
+        let home = TempHome::new();
+        let store = Store::new(home.path()).unwrap();
+        let bytes = build(ImageSpec {
+            name: "a",
+            args: &[],
+            elf: b"kept",
+        })
+        .unwrap();
+        let kept_path = store.image_path(store.import(&bytes).unwrap());
+        let alias = [0x42; 32];
+        symlink(&kept_path, store.image_path(alias)).unwrap();
+
+        assert!(matches!(
+            store.remove_blob(alias),
+            Err(StoreError::UnsafeStorePath)
+        ));
+        assert_eq!(fs::read(&kept_path).unwrap(), bytes);
+    }
+
+    // Production break caught: blob removal accepts a directory at a blob
+    // name and fails with an I/O error instead of refusing the entry.
+    #[test]
+    fn remove_blob_refuses_a_directory_at_a_blob_name() {
+        let home = TempHome::new();
+        let store = Store::new(home.path()).unwrap();
+        let digest = [0x24; 32];
+        fs::create_dir(store.image_path(digest)).unwrap();
+
+        assert!(matches!(
+            store.remove_blob(digest),
+            Err(StoreError::UnsafeStorePath)
+        ));
+        assert!(store.image_path(digest).is_dir());
+    }
+
+    // Production break caught: resolve treats a directory at a tag name as
+    // a tag file instead of refusing the entry.
+    #[test]
+    fn resolve_refuses_a_directory_at_a_tag_name() {
+        let home = TempHome::new();
+        let store = Store::new(home.path()).unwrap();
+        fs::create_dir(home.path().join("tags/dir")).unwrap();
+
+        assert!(matches!(
+            store.resolve("dir"),
+            Err(StoreError::UnsafeStorePath)
+        ));
+    }
+
+    // Production break caught: a regular file where a store directory
+    // belongs is accepted as that directory.
+    #[test]
+    fn rejects_regular_files_in_place_of_store_directories() {
+        let home = TempHome::new();
+        fs::write(home.path().join("tags"), b"not a directory").unwrap();
+        assert!(matches!(
+            Store::new(home.path()),
+            Err(StoreError::UnsafeStorePath)
+        ));
+
+        let home = TempHome::new();
+        let store = Store::new(home.path()).unwrap();
+        fs::remove_dir(home.path().join("images/sha256")).unwrap();
+        fs::write(home.path().join("images/sha256"), b"not a directory").unwrap();
+        assert!(matches!(
+            store.list_tags(),
+            Err(StoreError::UnsafeStorePath)
+        ));
+    }
+
+    // Production break caught: atomic_write gives up at the first temporary
+    // name that already exists instead of trying the next one.
+    #[test]
+    fn atomic_write_skips_temporary_names_that_already_exist() {
+        let home = TempHome::new();
+        // Other tests advance the shared counter at the same time; a wide
+        // window of taken names keeps the first attempt inside it.
+        let next = NEXT_TEMP_FILE.load(Ordering::Relaxed);
+        let taken: Vec<PathBuf> = (next..next + 64)
+            .map(|sequence| {
+                home.path().join(format!(
+                    "{TEMP_FILE_PREFIX}{}={sequence}",
+                    std::process::id()
+                ))
+            })
+            .collect();
+        for path in &taken {
+            fs::write(path, b"taken").unwrap();
+        }
+
+        let destination = home.path().join("destination");
+        atomic_write(&destination, b"published").unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"published");
+        for path in &taken {
+            assert_eq!(fs::read(path).unwrap(), b"taken");
+        }
+    }
+
+    // Production break caught: atomic_write retries a failure that is not a
+    // name collision and reports it as running out of temporary names.
+    #[test]
+    fn atomic_write_reports_errors_other_than_collisions() {
+        let home = TempHome::new();
+        let error = atomic_write(&home.path().join("missing/destination"), b"x").unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     }
 }
