@@ -1180,20 +1180,26 @@ mod tests {
         }
     }
 
+    // Catches an oci target that no longer reaches the importer: such a
+    // harness passes every input, so a valid seed must allocate more than
+    // the guard alone does for a task that does nothing.
     #[test]
     fn valid_oci_layouts_pass() {
+        // 結果を返すchannelも確保するため、空のtaskでもpeakは0にならない。
+        let GuardOutcome::Done { peak: idle } = run_guarded(|| {}, Duration::from_secs(5)) else {
+            panic!("an empty task must finish");
+        };
         for seed in builtin_seeds(FuzzTarget::Oci) {
+            let outcome = run_input(
+                FuzzTarget::Oci,
+                &seed,
+                Duration::from_secs(5),
+                DEFAULT_ALLOC_CAP,
+            );
             assert!(
-                matches!(
-                    run_input(
-                        FuzzTarget::Oci,
-                        &seed,
-                        Duration::from_secs(5),
-                        DEFAULT_ALLOC_CAP
-                    ),
-                    InputOutcome::Pass { .. }
-                ),
-                "valid oci seed must pass"
+                matches!(outcome, InputOutcome::Pass { peak_alloc } if peak_alloc > idle),
+                "valid oci seed must pass after building and importing its layout \
+                 (an empty task peaks at {idle} bytes): {outcome:?}"
             );
         }
     }
