@@ -119,7 +119,7 @@ pub struct RecordedRun {
     finalized: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     pid: u32,
     token: u64,
@@ -155,9 +155,16 @@ impl RunRecords {
 
     /// QEMUを起動する前に、固有名のdirectoryと未確定snapshotをsyncする。
     pub fn begin(&self) -> io::Result<RecordedRun> {
+        self.begin_as(probe_identity(std::process::id()))
+    }
+
+    /// 呼び出しprocessのidentityを`probe`として受け取る`begin`。後で照合も
+    /// decodeもできないidentity（終了済み、token不明、64 byteを超える名前）は
+    /// 書かずに拒否する。
+    fn begin_as(&self, probe: Probe) -> io::Result<RecordedRun> {
         checked_directory(&self.root)?;
         let pid = std::process::id();
-        let Probe::Found(identity) = probe_identity(pid) else {
+        let Probe::Found(identity) = probe else {
             return Err(invalid());
         };
         if !identity.running || identity.token == 0 || identity.comm.len() > 64 {
@@ -901,6 +908,7 @@ fn read_text(bytes: &mut &[u8], maximum: usize) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::instance::ProcessIdentity;
     use std::{
         fs,
         path::PathBuf,
@@ -1452,6 +1460,598 @@ mod tests {
         assert!(records.check_remove("r-9-9-9").is_err());
         assert!(records.remove("r-9-9-9").is_err());
         assert!(outside.0.join("kept").exists());
+    }
+
+    /// decodeの検査に使う、所有者identityを持つ未確定のsnapshot。
+    fn snapshot() -> Snapshot {
+        Snapshot {
+            pid: 4242,
+            token: 7,
+            comm: "minictr".to_owned(),
+            boot: "boot".to_owned(),
+            sequence: 3,
+            abandoned: false,
+            result: None,
+            stdout_len: 0,
+            stderr_len: 0,
+        }
+    }
+
+    fn decodes(snapshot: &Snapshot) -> bool {
+        Snapshot::decode(&snapshot.encode()).is_ok()
+    }
+
+    fn guest(code: u32, process_exits: &[(u32, u32)]) -> Snapshot {
+        Snapshot {
+            result: Some(RecordedExit::Guest {
+                code,
+                process_exits: process_exits.to_vec(),
+            }),
+            ..snapshot()
+        }
+    }
+
+    /// `supervise`が書き得る最大のprocess表。PIDは1から昇順で、全て0で終わる。
+    fn largest_process_table() -> Vec<(u32, u32)> {
+        (1..=(MAX_LOG / 8) as u32).map(|pid| (pid, 0)).collect()
+    }
+
+    fn link_state(pid: u32, token: u64, payload: &str) -> InstanceState {
+        InstanceState {
+            pid,
+            token,
+            comm: "qemu".to_owned(),
+            image: "img".to_owned(),
+            started: 0,
+            payload: PathBuf::from(payload),
+        }
+    }
+
+    // Catches a snapshot field being lost between `encode` and `decode`:
+    // every state a run saves reads back unchanged.
+    #[test]
+    fn snapshots_read_back_unchanged() {
+        let failed = Snapshot {
+            result: Some(RecordedExit::HostFailure {
+                diagnostic: "reap failure".to_owned(),
+            }),
+            ..snapshot()
+        };
+        let finished = Snapshot {
+            stdout_len: 10,
+            stderr_len: 20,
+            ..guest(5, &[(1, 0), (2, 5), (3, 7)])
+        };
+        let abandoned = Snapshot {
+            abandoned: true,
+            ..snapshot()
+        };
+        for saved in [snapshot(), abandoned, finished, failed] {
+            assert_eq!(Snapshot::decode(&saved.encode()).unwrap(), saved);
+        }
+    }
+
+    // Catches a snapshot without a full owner identity being read: a zero
+    // pid, a zero token, an empty name or an empty boot id each makes the
+    // record unreadable on its own.
+    #[test]
+    fn snapshots_need_every_part_of_the_owner_identity() {
+        assert!(decodes(&snapshot()));
+        assert!(!decodes(&Snapshot {
+            pid: 0,
+            ..snapshot()
+        }));
+        assert!(!decodes(&Snapshot {
+            token: 0,
+            ..snapshot()
+        }));
+        assert!(!decodes(&Snapshot {
+            comm: String::new(),
+            ..snapshot()
+        }));
+        assert!(!decodes(&Snapshot {
+            boot: String::new(),
+            ..snapshot()
+        }));
+    }
+
+    // Catches the size limits drifting from what a run writes: the two log
+    // lengths may add up to exactly MAX_LOG, and the name, the boot id and
+    // the diagnostic may be exactly as long as their limits. One more byte,
+    // or a sum that overflows, makes the record unreadable.
+    #[test]
+    fn snapshots_accept_sizes_up_to_their_limits() {
+        let logged = |stdout_len, stderr_len| Snapshot {
+            stdout_len,
+            stderr_len,
+            ..snapshot()
+        };
+        assert!(decodes(&logged(MAX_LOG as u64 - 1, 1)));
+        assert!(!decodes(&logged(MAX_LOG as u64, 1)));
+        assert!(!decodes(&logged(u64::MAX, 1)));
+        let named = |comm: String, boot: String| Snapshot {
+            comm,
+            boot,
+            ..snapshot()
+        };
+        assert!(decodes(&named("c".repeat(64), "b".repeat(128))));
+        assert!(!decodes(&named("c".repeat(65), "boot".to_owned())));
+        assert!(!decodes(&named("minictr".to_owned(), "b".repeat(129))));
+        let failed = |length| Snapshot {
+            result: Some(RecordedExit::HostFailure {
+                diagnostic: "d".repeat(length),
+            }),
+            ..snapshot()
+        };
+        assert!(decodes(&failed(MAX_DIAGNOSTIC)));
+        assert!(!decodes(&failed(MAX_DIAGNOSTIC + 1)));
+    }
+
+    // Catches the per-process table accepting what `supervise` never writes
+    // or refusing what it may write: pids must increase, the code must be
+    // the first nonzero result in pid order (0 when all are 0), the count
+    // must match the bytes that follow, and up to MAX_LOG / 8 entries fit.
+    #[test]
+    fn process_tables_keep_pid_order_and_the_first_nonzero_code() {
+        assert!(decodes(&guest(5, &[(1, 0), (2, 5), (3, 7)])));
+        assert!(decodes(&guest(0, &[(1, 0), (2, 0)])));
+        assert!(decodes(&guest(9, &[])));
+        assert!(!decodes(&guest(7, &[(1, 0), (2, 5), (3, 7)])));
+        assert!(!decodes(&guest(0, &[(1, 0), (2, 5)])));
+        assert!(!decodes(&guest(3, &[(1, 0), (2, 0)])));
+        assert!(!decodes(&guest(0, &[(2, 0), (1, 0)])));
+        assert!(!decodes(&guest(0, &[(1, 0), (1, 0)])));
+        let mut extra = guest(0, &[(1, 0)]).encode();
+        extra.extend([0; 8]);
+        assert!(Snapshot::decode(&extra).is_err());
+        let mut table = largest_process_table();
+        assert!(decodes(&guest(0, &table)));
+        table.push((table.len() as u32 + 1, 0));
+        assert!(!decodes(&guest(0, &table)));
+    }
+
+    // Catches MAX_RECORD falling below the largest snapshot `decode`
+    // accepts: a finished record with the largest process table reads back.
+    #[test]
+    fn the_largest_snapshot_still_fits_the_record_limit() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let result = RecordedExit::Guest {
+            code: 0,
+            process_exits: largest_process_table(),
+        };
+        run.snapshot.result = Some(result.clone());
+        atomic_snapshot(&run.root, &run.snapshot).unwrap();
+        run.finalized = true;
+        assert_eq!(
+            records.observe(run.id()).unwrap(),
+            RecordedObservation::Finished(result)
+        );
+    }
+
+    // Catches the bounded reader cutting a file short or refusing one at its
+    // limit: a file of exactly `maximum` bytes reads whole, from offset 0 up
+    // to offset `maximum`, and a file or offset past the limit is refused.
+    #[test]
+    fn bounded_reads_take_a_file_up_to_its_limit_from_any_offset() {
+        let temp = Temp::new();
+        private_directory(&temp.0).unwrap();
+        let path = temp.0.join("file");
+        private_file(&path)
+            .unwrap()
+            .write_all(b"0123456789abcdef")
+            .unwrap();
+        assert_eq!(bounded_file(&path, 16).unwrap(), b"0123456789abcdef");
+        assert_eq!(
+            bounded_file(&path, 15).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(bounded_file_from(&path, 16, 10).unwrap(), b"abcdef");
+        assert_eq!(bounded_file_from(&path, 16, 16).unwrap(), b"");
+        assert!(bounded_file_from(&path, 16, 17).is_err());
+        assert!(bounded_file_from(&path, 32, 17).is_err());
+    }
+
+    // Catches a run writing past MAX_LOG, or being refused below it: the two
+    // streams may hold exactly MAX_LOG bytes together, and one more is
+    // refused without being written.
+    #[test]
+    fn a_run_may_log_exactly_max_log_bytes() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        run.push(&SessionEvent::Stdout(vec![b'o'; MAX_LOG - 1]))
+            .unwrap();
+        run.push(&SessionEvent::Stderr(b"e".to_vec())).unwrap();
+        assert!(run.push(&SessionEvent::Stdout(b"o".to_vec())).is_err());
+        assert_eq!(
+            records
+                .read_log(run.id(), RecordStream::Stdout)
+                .unwrap()
+                .len(),
+            MAX_LOG - 1
+        );
+        assert_eq!(
+            records.read_log(run.id(), RecordStream::Stderr).unwrap(),
+            b"e"
+        );
+    }
+
+    // Catches the recording failure losing its cause: callers print it and
+    // walk `source()` down to the I/O error.
+    #[test]
+    fn recording_failures_name_and_expose_their_cause() {
+        let failure = RecordingFailure {
+            error: io::Error::other("disk full"),
+            run_result: None,
+        };
+        assert_eq!(failure.to_string(), "run recording failed: disk full");
+        let source = std::error::Error::source(&failure).unwrap();
+        assert_eq!(source.to_string(), "disk full");
+    }
+
+    // Catches a store or a results directory that is not a private directory
+    // being used: a symlinked store, a store that is a file, and a results
+    // path that is a file are all refused as unsafe.
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_a_store_or_results_that_is_not_a_private_directory() {
+        use std::os::unix::fs::symlink;
+        let temp = Temp::new();
+        private_directory(&temp.0).unwrap();
+        let store = temp.0.join("store");
+        private_directory(&store).unwrap();
+        let link = temp.0.join("link");
+        symlink(&store, &link).unwrap();
+        let file = temp.0.join("file");
+        private_file(&file).unwrap();
+        for path in [&link, &file] {
+            let error = RunRecords::open(path).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{path:?}");
+        }
+        private_file(&store.join("results")).unwrap();
+        let error = RunRecords::open(&store).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // Catches a supervisor identity that could never be confirmed or read
+    // back being written: an unknown or ended process, an unknown start
+    // token, and a name longer than the 64 bytes `decode` accepts are
+    // refused before anything is created.
+    #[test]
+    fn begin_refuses_an_identity_it_could_not_confirm_later() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let Probe::Found(own) = probe_identity(std::process::id()) else {
+            panic!("identity");
+        };
+        let found = |running, token, comm: &str| {
+            Probe::Found(ProcessIdentity {
+                running,
+                token,
+                comm: comm.to_owned(),
+            })
+        };
+        for probe in [
+            Probe::Gone,
+            Probe::Transient,
+            found(false, own.token, &own.comm),
+            found(true, 0, &own.comm),
+            found(true, own.token, &"c".repeat(65)),
+        ] {
+            let error = records.begin_as(probe).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        assert!(records.list().unwrap().is_empty());
+        let run = records
+            .begin_as(found(true, own.token, &"c".repeat(64)))
+            .unwrap();
+        let saved = Snapshot::decode(&fs::read(run.root.join("snapshot")).unwrap()).unwrap();
+        assert_eq!(saved.comm, "c".repeat(64));
+    }
+
+    // Catches `begin` giving up at the first name another record holds, or
+    // trying forever: taken names are skipped, and 64 taken names in a row
+    // end in an error.
+    #[test]
+    fn begin_skips_taken_names_and_stops_after_64() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let first = records.begin().unwrap();
+        let (pid, token) = (first.snapshot.pid, first.snapshot.token);
+        // Other tests also draw from SEQUENCE, so take names from its current
+        // value onward; `begin` draws later values than these.
+        let take = |count| {
+            let next = SEQUENCE.load(Ordering::Relaxed);
+            for sequence in next..next + count {
+                fs::create_dir(records.root.join(format!("r-{pid}-{token}-{sequence}"))).unwrap();
+            }
+            next + count
+        };
+        let free = take(8);
+        assert!(records.begin().unwrap().snapshot.sequence >= free);
+        take(1000);
+        let error = records.begin().err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    // Catches begin retrying every mkdir failure as a taken name: when the
+    // record path no longer fits PATH_MAX, begin returns that error at once
+    // instead of "record name collisions" after 64 attempts.
+    #[cfg(unix)]
+    #[test]
+    fn begin_returns_a_failure_other_than_a_taken_name_at_once() {
+        let temp = Temp::new();
+        fs::create_dir(&temp.0).unwrap();
+        // Nest directories until `results` ends within 8 bytes of the longest
+        // path the kernel accepts; the shortest record name is 7 bytes.
+        let target = libc::PATH_MAX as usize - 1 - "/results".len();
+        let mut store = fs::canonicalize(&temp.0).unwrap();
+        while target - store.as_os_str().len() >= 2 {
+            let room = target - store.as_os_str().len() - 1;
+            store.push("d".repeat(room.min(200)));
+            fs::create_dir(&store).unwrap();
+        }
+        let records = RunRecords::open(&store).unwrap();
+        let error = records.begin().err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::ENAMETOOLONG), "{error}");
+    }
+
+    // Catches an unsafe record being reported as missing, and a removal that
+    // cannot move the record aside deleting something else: a symlinked
+    // record is refused as unsafe, and when the removing name is held by a
+    // nonempty directory the removal fails and leaves both in place.
+    #[cfg(unix)]
+    #[test]
+    fn removal_reports_unsafe_records_and_keeps_records_it_cannot_move() {
+        use std::os::unix::fs::symlink;
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let id = finished(&records);
+        let record = records.root.join(&id);
+        let moved = temp.0.join("moved");
+        fs::rename(&record, &moved).unwrap();
+        symlink(&moved, &record).unwrap();
+        assert_eq!(
+            records.check_remove(&id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            records.remove(&id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(&record).unwrap();
+        fs::rename(&moved, &record).unwrap();
+
+        let removing = records.removing(&id);
+        private_directory(&removing).unwrap();
+        fs::write(removing.join("left"), b"left").unwrap();
+        assert!(records.remove(&id).is_err());
+        assert!(records.contains(&id));
+        assert!(removing.join("left").exists());
+    }
+
+    // Catches a reused pid counting as the supervisor: `may_write` needs the
+    // recorded start token and name to match the live process, not only a
+    // running process at that pid.
+    #[test]
+    fn may_write_needs_the_recorded_token_and_name() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        assert!(records.may_write(run.id()).unwrap());
+        let recorded = run.snapshot.clone();
+        for forged in [
+            Snapshot {
+                token: recorded.token + 1,
+                ..recorded.clone()
+            },
+            Snapshot {
+                comm: format!("{}-other", recorded.comm),
+                ..recorded.clone()
+            },
+        ] {
+            atomic_snapshot(&run.root, &forged).unwrap();
+            assert!(!records.may_write(run.id()).unwrap());
+        }
+        atomic_snapshot(&run.root, &recorded).unwrap();
+        assert!(records.may_write(run.id()).unwrap());
+        run.snapshot = recorded;
+    }
+
+    // Catches a handle writing to a record it does not own: with a snapshot
+    // from another boot, or one naming another live process, output and the
+    // instance link are refused; the owner can still write.
+    #[cfg(unix)]
+    #[test]
+    fn a_handle_writes_only_while_it_owns_the_record() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let recorded = run.snapshot.clone();
+        let state = link_state(5, 7, "/tmp/minicontainer-run-owned");
+        let output = SessionEvent::Stdout(b"x".to_vec());
+
+        run.snapshot.boot.push_str("-previous-boot");
+        assert!(run.push(&output).is_err());
+        assert!(run.registered("i-5", &state).is_err());
+
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        // Wait for exec: a forked child still carries the parent's name.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let identity = loop {
+            match probe_identity(child.id()) {
+                Probe::Found(identity) if identity.comm == "sleep" => break identity,
+                _ if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                _ => panic!("sleep did not start"),
+            }
+        };
+        run.snapshot = Snapshot {
+            pid: child.id(),
+            token: identity.token,
+            comm: identity.comm,
+            ..recorded.clone()
+        };
+        let foreign = run.push(&output);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(foreign.is_err());
+
+        run.snapshot = recorded;
+        run.push(&output).unwrap();
+        run.registered("i-5", &state).unwrap();
+        assert_eq!(
+            records.read_log(run.id(), RecordStream::Stdout).unwrap(),
+            b"x"
+        );
+    }
+
+    // Catches an instance link that a reader would refuse or misread being
+    // saved: the id must be the canonical `i-<pid>` of the state's own
+    // nonzero pid, the start token must be known, and an oversized link is
+    // refused. A valid link reads back as the same state.
+    #[test]
+    fn instance_links_name_the_state_they_save() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let payload = "/tmp/minicontainer-run-linked";
+        let oversized = format!("/{}", "p".repeat(2048));
+        for (id, state) in [
+            ("i-0", link_state(0, 7, payload)),
+            ("i-5", link_state(6, 7, payload)),
+            ("i-5", link_state(5, 0, payload)),
+            ("i-5", link_state(5, 7, &oversized)),
+        ] {
+            assert!(run.registered(id, &state).is_err(), "{id} {state:?}");
+        }
+        assert!(!run.root.join("instance").exists());
+        run.registered("i-5", &link_state(5, 7, payload)).unwrap();
+        assert_eq!(
+            records.linked_instance(run.id()).unwrap(),
+            Some(link_state(5, 7, payload))
+        );
+    }
+
+    // Catches a saved link to a state without a pid or a start token being
+    // read: such a link could never be matched to a live QEMU.
+    #[test]
+    fn instance_links_need_a_pid_and_a_start_token() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let run = records.begin().unwrap();
+        for (pid, token) in [(0, 7), (5, 0)] {
+            let mut bytes = b"minicontainer-instance-link-v1\n".to_vec();
+            bytes.extend(link_state(pid, token, "/tmp/minicontainer-run-zero").encode());
+            atomic_record_file(&run.root, "instance", &bytes).unwrap();
+            assert_eq!(
+                records.linked_instance(run.id()).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    /// 受け取ったeventと登録を順に残す転送先。
+    #[derive(Default)]
+    struct Collected {
+        events: Vec<SessionEvent>,
+        registered: Vec<String>,
+    }
+    impl OutputSink for Collected {
+        fn registered(&mut self, id: &str, _state: &InstanceState) -> io::Result<()> {
+            self.registered.push(id.to_owned());
+            Ok(())
+        }
+        fn push(&mut self, event: &SessionEvent) -> io::Result<()> {
+            self.events.push(event.clone());
+            Ok(())
+        }
+    }
+
+    // Catches the observer of a supervised run missing what the record keeps,
+    // or the record missing what the observer sees: both streams and the
+    // instance registration reach the record and then the observer.
+    #[test]
+    fn the_record_and_the_observer_both_receive_output_and_registration() {
+        let temp = Temp::new();
+        let records = RunRecords::open(&temp.0).unwrap();
+        let mut run = records.begin().unwrap();
+        let mut collected = Collected::default();
+        let state = link_state(5, 7, "/tmp/minicontainer-run-observed");
+        let events = [
+            SessionEvent::Stdout(b"out".to_vec()),
+            SessionEvent::Stderr(b"err".to_vec()),
+        ];
+        let mut observer = RecordedObserver {
+            record: &mut run,
+            observer: &mut collected,
+        };
+        for event in &events {
+            observer.push(event).unwrap();
+        }
+        observer.registered("i-5", &state).unwrap();
+        assert_eq!(collected.events, events);
+        assert_eq!(collected.registered, ["i-5"]);
+        assert_eq!(
+            records.read_log(run.id(), RecordStream::Stdout).unwrap(),
+            b"out"
+        );
+        assert_eq!(
+            records.read_log(run.id(), RecordStream::Stderr).unwrap(),
+            b"err"
+        );
+        assert_eq!(records.linked_instance(run.id()).unwrap(), Some(state));
+    }
+
+    // Catches instance ids that would name another state file being
+    // accepted: only `i-` and a nonzero u32 without sign or leading zeros is
+    // canonical.
+    #[test]
+    fn canonical_instance_ids_are_i_and_a_nonzero_pid() {
+        assert!(canonical_instance("i-1"));
+        assert!(canonical_instance("i-4294967295"));
+        for id in [
+            "i-0",
+            "i-01",
+            "i-+1",
+            "i--1",
+            "i-",
+            "x-1",
+            "i-4294967296",
+            "i-1 ",
+        ] {
+            assert!(!canonical_instance(id), "{id}");
+        }
+    }
+
+    // Catches a host diagnostic being cut inside a UTF-8 character or past
+    // its limit: the saved text ends at the last character boundary within
+    // MAX_DIAGNOSTIC bytes.
+    #[test]
+    fn diagnostics_are_cut_at_a_character_boundary_within_the_limit() {
+        assert_eq!(bounded_diagnostic("short"), "short");
+        assert_eq!(
+            bounded_diagnostic(&"a".repeat(MAX_DIAGNOSTIC + 10)).len(),
+            MAX_DIAGNOSTIC
+        );
+        let straddling = format!("{}é", "a".repeat(MAX_DIAGNOSTIC - 1));
+        assert_eq!(
+            bounded_diagnostic(&straddling),
+            "a".repeat(MAX_DIAGNOSTIC - 1)
+        );
+    }
+
+    // Catches the boot id coming from anywhere but the kernel: a record from
+    // before a reboot must not look current, which only the kernel's boot id
+    // can tell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_identity_is_the_kernel_boot_id() {
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        assert_eq!(boot_identity().unwrap(), id.trim());
     }
 
     #[test]
