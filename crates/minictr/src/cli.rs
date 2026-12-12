@@ -2701,6 +2701,39 @@ mod tests {
         }
     }
 
+    // Catches `RealEnv` reading the wrong variables: the store, kernel and
+    // home come from `MINICTR_STORE`, `MINICTR_KERNEL` and `HOME`, as the
+    // README documents. Only a child run of this test binary sets them, so
+    // no other test sees the change.
+    #[test]
+    fn real_env_reads_the_documented_variables() {
+        const CHILD: &str = "MINICTR_TEST_REAL_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(RealEnv.store_override(), Some("/probe/store".into()));
+            assert_eq!(RealEnv.kernel_override(), Some("/probe/kernel".into()));
+            assert_eq!(RealEnv.home(), Some("/probe/home".into()));
+            return;
+        }
+        // test名は`module_path!`から先頭のcrate名を除いたpathで始まる。
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::real_env_reads_the_documented_variables");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .env("MINICTR_STORE", "/probe/store")
+            .env("MINICTR_KERNEL", "/probe/kernel")
+            .env("HOME", "/probe/home")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // filterが外れると0件のまま成功するため、1件を走らせたことも見る。
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn home_env() -> FakeEnv {
         FakeEnv {
             store: None,
@@ -3635,6 +3668,21 @@ mod tests {
         assert_eq!(
             parse(["image", "build", "hello", "./a.elf", "./b.elf"]),
             Err(CliError::UnexpectedArgument("./b.elf".to_owned()))
+        );
+    }
+
+    // Catches reading a lone `-` as an unknown option: as in POSIX utility
+    // syntax it is an operand, so `image build` takes it as the ELF path.
+    #[test]
+    fn takes_a_lone_dash_as_an_operand() {
+        assert_eq!(
+            parse(["image", "build", "hello", "-"]),
+            Ok(Command::Image(ImageCommand::Build(ImageBuildArgs {
+                image: "hello".into(),
+                elf: PathBuf::from("-"),
+                args: Vec::new(),
+                store: None,
+            })))
         );
     }
 
@@ -5121,6 +5169,34 @@ mod supervision_tests {
         }
         assert!(parse(&["status", "--wait", "--wait", "r-1-2-3"]).is_err());
         assert!(parse(&["stop", "--wait", "r-1-2-3"]).is_err());
+    }
+
+    // Catches the `--wait` scan losing track of option values: `--wait` may
+    // follow the ID, and the value after `--store` or `--timeout-ms` is taken
+    // verbatim even when it reads `--wait`, the same way `stop` takes it.
+    #[test]
+    fn status_finds_wait_anywhere_but_in_an_option_value() {
+        let status = |store: Option<&str>, wait: bool| {
+            Ok(Command::Status(StatusArgs {
+                query: StopArgs {
+                    id: "r-1-2-3".into(),
+                    store: store.map(PathBuf::from),
+                    timeout: DEFAULT_STOP_TIMEOUT,
+                },
+                wait,
+            }))
+        };
+        // IDの後ろに置いた`--wait`も拾う。
+        assert_eq!(parse(&["status", "r-1-2-3", "--wait"]), status(None, true));
+        // option値の位置にある`--wait`は値として渡し、待機の指定にはしない。
+        assert_eq!(
+            parse(&["status", "--store", "--wait", "r-1-2-3"]),
+            status(Some("--wait"), false)
+        );
+        assert_eq!(
+            parse(&["status", "--timeout-ms", "--wait", "r-1-2-3"]),
+            Err(CliError::InvalidTimeout("--wait".into()))
+        );
     }
 
     #[test]
