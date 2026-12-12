@@ -418,7 +418,7 @@ impl Drop for SystemDetachedChild {
 mod tests {
     use super::{
         DetachBackend, DetachLogs, DetachRequest, DetachedChild, DetachedRuntime,
-        SystemDetachedChild,
+        SystemDetachedChild, read_diagnostics, read_uart,
     };
     use crate::{
         HostSignal, InstanceDir, InstanceRegistration, InstanceRow, InstanceStatus,
@@ -452,6 +452,24 @@ mod tests {
                 bytes.extend(frame(FrameKind::Exit, &42u32.to_le_bytes()));
                 fs::write(path, bytes).unwrap();
             }
+            Ok("exit") => std::process::exit(7),
+            Ok("grandchild") => {
+                // 同じprocess groupに属する孫を残し、そのPIDをfileへ書いてから
+                // 寝る。group宛のsignalが直接の子だけに届いていないかを
+                // 検査する経路になる。孫はあえてwaitしない。
+                #[allow(clippy::zombie_processes)]
+                let grandchild = Command::new(helper_program())
+                    .args(["--ignored", "--exact", "detach::tests::instance_helper"])
+                    .env(HELPER_ENV, "sleep")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let path = env::var_os("MINICONTAINER_HELPER_PID").unwrap();
+                fs::write(path, grandchild.id().to_string()).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+            }
             mode => panic!("unknown instance helper mode: {mode:?}"),
         }
     }
@@ -483,21 +501,67 @@ mod tests {
     /// detached runが登録するQEMUと同じく、自process groupを持つsleeper。
     #[cfg(unix)]
     fn spawn_sleeper() -> Child {
+        spawn_group_helper("sleep", None)
+    }
+
+    /// 自process groupのleaderとして`mode`のhelperを起動する。`pid_file`を
+    /// 渡すと、helperはそこへ孫のPIDを書く。
+    #[cfg(unix)]
+    fn spawn_group_helper(mode: &str, pid_file: Option<&std::path::Path>) -> Child {
         use std::os::unix::process::CommandExt;
-        Command::new(env::current_exe().expect("the test binary path must exist"))
+        let mut command = Command::new(helper_program());
+        command
             .args([
                 "--ignored",
                 "--exact",
                 "detach::tests::instance_helper",
                 "--nocapture",
             ])
-            .env(HELPER_ENV, "sleep")
+            .env(HELPER_ENV, mode)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .expect("the sleeper helper must spawn")
+            .process_group(0);
+        if let Some(path) = pid_file {
+            command.env("MINICONTAINER_HELPER_PID", path);
+        }
+        command.spawn().expect("the helper must spawn")
+    }
+
+    /// `pid`のprocessがまだ存在するか。signal 0は存在と権限だけを検査する。
+    #[cfg(unix)]
+    fn pid_is_alive(pid: u32) -> bool {
+        // SAFETY: signal 0を渡す`kill(2)`は副作用を持たない。
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    /// processが`limit`以内に消えればtrueを返す。pollだけで、killしない。
+    #[cfg(unix)]
+    fn wait_for_death(pid: u32, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while pid_is_alive(pid) {
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// helperが`path`へ書いた孫のPIDを待って読む。
+    #[cfg(unix)]
+    fn read_pid_file(path: &std::path::Path) -> u32 {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pid) = fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.parse().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < end, "the helper never wrote its pid file");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn valid_bundle() -> Vec<u8> {
@@ -1364,5 +1428,149 @@ mod tests {
 
         assert!(matches!(error, RuntimeError::Bundle(_)));
         assert!(trace.borrow().is_empty(), "spawn must not be attempted");
+    }
+
+    // Catches a poll reading less than 128 KiB of the UART log: one poll
+    // must take a whole 64 KiB firmware preamble and the Ready frame behind
+    // it, while still bounding what a single poll holds in memory.
+    #[test]
+    fn a_uart_poll_reads_at_most_128_kib() {
+        let root = TempRoot::create();
+        let path = root.0.join("uart.log");
+        fs::write(&path, vec![b'u'; 200_000]).unwrap();
+        let mut uart = None;
+
+        assert_eq!(read_uart(&mut uart, &path).unwrap().len(), 128 * 1024);
+        assert_eq!(
+            read_uart(&mut uart, &path).unwrap().len(),
+            200_000 - 128 * 1024
+        );
+        assert!(read_uart(&mut uart, &path).unwrap().is_empty());
+    }
+
+    // Catches treating every open failure as "QEMU has not created the log
+    // yet": only a missing file means no bytes, and any other error must end
+    // the handshake instead of waiting out the deadline.
+    #[test]
+    fn a_uart_log_that_cannot_be_opened_is_an_error_unless_it_is_missing() {
+        let root = TempRoot::create();
+        let mut uart = None;
+        assert!(
+            read_uart(&mut uart, &root.0.join("uart.log"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(uart.is_none());
+
+        // 通常fileの下のpathは、無いのではなく開けない（ENOTDIR）。
+        let file = root.0.join("file");
+        fs::write(&file, b"").unwrap();
+        assert!(read_uart(&mut uart, &file.join("uart.log")).is_err());
+    }
+
+    // Catches the boot-failure diagnostics keeping less than the last 4 KiB
+    // of qemu.log, where QEMU writes its own error lines.
+    #[test]
+    fn boot_failure_diagnostics_keep_the_last_4_kib_of_the_qemu_log() {
+        let root = TempRoot::create();
+        let path = root.0.join("qemu.log");
+        let mut log = b"older line\n".to_vec();
+        log.extend(vec![b'q'; 4096]);
+        fs::write(&path, log).unwrap();
+
+        assert_eq!(read_diagnostics(&path), "q".repeat(4096));
+        assert_eq!(read_diagnostics(&root.0.join("missing.log")), "");
+    }
+
+    // Catches the system child misreporting its pid, which the instance
+    // record stores for `minictr stop`, and Drop leaving the process running
+    // when a failed detach abandons the child.
+    #[test]
+    #[cfg(unix)]
+    fn dropping_a_system_child_kills_and_reaps_the_process_it_names() {
+        let sleeper = spawn_sleeper();
+        let pid = sleeper.id();
+        let child = SystemDetachedChild {
+            child: sleeper,
+            reaped_status: None,
+        };
+        assert_eq!(child.id(), pid);
+
+        drop(child);
+
+        assert!(!pid_is_alive(pid));
+    }
+
+    // Catches release reaping the child as a drop would: after the handshake
+    // QEMU must keep running for `minictr stop` to collect.
+    #[test]
+    #[cfg(unix)]
+    fn releasing_a_system_child_leaves_the_process_running() {
+        let sleeper = spawn_sleeper();
+        let pid = sleeper.id();
+
+        SystemDetachedChild {
+            child: sleeper,
+            reaped_status: None,
+        }
+        .release();
+
+        let alive = pid_is_alive(pid);
+        // releaseは回収を手放すため、testがgroupを止めて回収する。
+        // SAFETY: `pid`はこのtestがspawnしたgroup leaderで、`waitpid`へ
+        // 渡すstatusのpointerはnullを許す。
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+        }
+        assert!(alive, "release must not stop the process");
+    }
+
+    // Catches forwarding a host signal to the QEMU process alone, or not at
+    // all: detached QEMU leads its own process group, and the signal must
+    // reach every process in it, or QEMU's children outlive the interrupted
+    // handshake.
+    #[test]
+    #[cfg(unix)]
+    fn a_forwarded_signal_reaches_the_whole_group_of_a_system_child() {
+        let root = TempRoot::create();
+        let pid_file = root.0.join("grandchild.pid");
+        let mut child = SystemDetachedChild {
+            child: spawn_group_helper("grandchild", Some(&pid_file)),
+            reaped_status: None,
+        };
+        let grandchild = read_pid_file(&pid_file);
+
+        child.send_signal(HostSignal::Terminate).unwrap();
+
+        let dead = wait_for_death(grandchild, Duration::from_secs(3));
+        // 失敗しても孫を残さない。
+        // SAFETY: 正のPIDを渡す`kill(2)`は、そのprocessだけへ送る。
+        unsafe { libc::kill(grandchild as libc::pid_t, libc::SIGKILL) };
+        assert!(dead, "the forwarded signal must reach the grandchild");
+        assert!(!child.terminate_and_reap().unwrap().success);
+    }
+
+    // Catches the system child never reporting an exit, which the handshake
+    // polls to notice a QEMU that died before Ready, and treating a signal to
+    // a group that already exited as a failure.
+    #[test]
+    #[cfg(unix)]
+    fn a_system_child_reports_its_exit_and_ignores_signals_afterwards() {
+        let mut child = SystemDetachedChild {
+            child: spawn_group_helper("exit", None),
+            reaped_status: None,
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < end, "the helper must exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code, Some(7));
+
+        child.send_signal(HostSignal::Interrupt).unwrap();
     }
 }

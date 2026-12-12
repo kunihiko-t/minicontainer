@@ -747,6 +747,29 @@ mod tests {
         );
     }
 
+    // Catches the error chain stopping at SessionError: a caller walking
+    // `Error::source` must reach the protocol error that names the bad
+    // header field, and nothing for errors without a cause.
+    #[test]
+    fn only_a_protocol_error_exposes_a_source() {
+        use std::error::Error;
+
+        let protocol = ProtocolError::Header(ControlError::WrongFixedPayloadLength);
+        assert_eq!(
+            SessionError::Protocol(protocol.clone())
+                .source()
+                .map(ToString::to_string),
+            Some(protocol.to_string())
+        );
+        for error in [
+            SessionError::MissingExit,
+            SessionError::GuestOutputTooLarge,
+            SessionError::GuestError(b"boom".to_vec()),
+        ] {
+            assert!(error.source().is_none(), "{error}");
+        }
+    }
+
     // Catches treating output as trusted before the guest has proved the
     // protocol version through its Ready control frame.
     #[test]
