@@ -925,7 +925,15 @@ pub fn list_resolved(
     0
 }
 
-/// `ps`のAGE列の表示。記録時刻からの経過秒を最短の単位へ畳む。
+/// AGE列の起点と比べる現在のunix epoch秒。時計がepochより前なら0とする。
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// `ps`と`record list`のAGE列の表示。記録時刻からの経過秒を最短の単位へ畳む。
 fn format_age(seconds: u64) -> String {
     if seconds < 120 {
         format!("{seconds}s")
@@ -954,10 +962,7 @@ pub fn ps_resolved(resolved: &ResolvedPs, stdout: &mut dyn Write, stderr: &mut d
             return RUNTIME_EXIT;
         }
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    let now = unix_now();
     if let Err(error) = writeln!(stdout, "INSTANCE\tPID\tIMAGE\tSTATE\tAGE") {
         let _ = writeln!(stderr, "minictr: failed to write stdout: {error}");
         return RUNTIME_EXIT;

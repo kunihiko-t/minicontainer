@@ -42,8 +42,8 @@ exited	42	-
 exit=42
 hello from guest
 guest stderr
-RECORD	STATE	CODE	INSTANCE
-r-<監視PID>-<開始token>-0	exited	42	-
+RECORD	STATE	CODE	INSTANCE	IMAGE	AGE
+r-<監視PID>-<開始token>-0	exited	42	-	hello	<経過秒>s
 r-<監視PID>-<開始token>-0 removed
 ```
 
@@ -147,8 +147,11 @@ minictr: 記録r-<監視PID>-<開始token>-0には止めるQEMUの登録がな�
 ## 記録の一覧と削除
 
 記録は明示的に消すまで`results/`に残り、保持期間による自動削除はない。
-`record list`はheader行の後に、記録IDの文字列順で1記録1行を出し、各行の判定は`status`と同じである。
-読めない記録は`corrupt`、削除が途中で止まった記録は`removing`として出す。
+`record list`はheader行の後に、記録IDの文字列順で1記録1行を出す。
+STATE、CODE、INSTANCEの判定は`status`と同じであり、読めない記録は`corrupt`、削除が途中で止まった記録は`removing`として出す。
+IMAGEは`start`に渡したtag、AGEはQEMUを登録してからの経過時間で、`ps`の同名の列と同じ表記である。
+この二つは記録がQEMUを登録したときに保存した値から作るため、確定した記録にも残る。
+消す前に、どのimageをいつ動かした記録かを確かめられる。
 
 ```sh
 minictr record list --store "$STORE"

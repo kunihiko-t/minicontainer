@@ -72,8 +72,10 @@ minictr record prune --store /path/to/store
 minictr record prune --store /path/to/store --force
 ```
 
-`record list` はheader行 `RECORD STATE CODE INSTANCE` に続けて、記録IDの文字列順（開始順ではない）に1記録1行のtab区切りを出して0で終わる。
+`record list` はheader行 `RECORD STATE CODE INSTANCE IMAGE AGE` に続けて、記録IDの文字列順（開始順ではない）に1記録1行のtab区切りを出して0で終わる。
 STATE・CODE・INSTANCEは `status` と同じ判定で、読めない記録は `corrupt`、削除が途中で止まった記録は `removing` とし、残りの列を `-` にする。
+IMAGEとAGEは記録がQEMUを登録したときに保存したstateから作るため、確定した記録や監視役を失った記録にも出る。
+IMAGEは `start` に渡したtag、AGEはQEMUの登録からの経過時間を `ps` のAGE列と同じく `s`、`m`、`h`、`d` へ畳んだ値であり、QEMUを登録する前に終わった記録では両方を `-` にする。
 一覧の途中で削除された記録は出さない。`results/` 自体を読めない場合は標準出力へ何も出さずに125で終わる。
 
 `record remove` は削除した記録を `<記録ID> removed` と一行出して0で終わる。

@@ -913,6 +913,27 @@ fn run_supervised_multi(minictr: &Path, kernel: &Path) -> Result<(), E2EError> {
     leftovers.map(|_| ())
 }
 
+/// `record list`の表から各行のAGE列を外す。AGE列は実行時刻で変わるため、
+/// header行は`AGE`、記録の行はE2Eの実行時間に収まる2時間未満の経過時間
+/// （`<数字>s`か`<数字>m`）であることだけを確かめる。E2Eの記録はすべてQEMUを
+/// 登録しているので、記録の行の`-`は受け付けない。形が違えば`None`を返す。
+fn record_table_without_age(stdout: &[u8]) -> Option<String> {
+    let mut table = String::new();
+    let lines = std::str::from_utf8(stdout).ok()?.split_inclusive('\n');
+    for (index, line) in lines.enumerate() {
+        let (rest, age) = line.strip_suffix('\n')?.rsplit_once('\t')?;
+        let fresh = age.strip_suffix(['s', 'm']).is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+        });
+        if !(if index == 0 { age == "AGE" } else { fresh }) {
+            return None;
+        }
+        table.push_str(rest);
+        table.push('\n');
+    }
+    Some(table)
+}
+
 /// 実CLIを別processから再接続し、保存結果と旧state回収を確認する。
 fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result<(), E2EError> {
     use minicontainer_runtime::{InstanceDir, InstanceRow, RecordStream, RunRecords};
@@ -1072,9 +1093,10 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 let listed =
                     run_with_timeout(minictr, &record("list", &[]), None, &[], COMMAND_TIMEOUT)?;
                 if listed.status.code() != Some(0)
-                    || listed.stdout
-                        != format!("RECORD\tSTATE\tCODE\tINSTANCE\n{id}\trunning\t-\t{instance}\n")
-                            .into_bytes()
+                    || record_table_without_age(&listed.stdout)
+                        != Some(format!(
+                            "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\n{id}\trunning\t-\t{instance}\t{E2E_IMAGE}\n"
+                        ))
                 {
                     return Err(problem(format!("実行中の記録の一覧が不正: {listed:?}")));
                 }
@@ -1238,12 +1260,15 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
             {
                 return Err(problem("stateが残留".into()));
             }
-            let mut table = format!("RECORD\tSTATE\tCODE\tINSTANCE\n{id}\t").into_bytes();
+            // 確定した記録にも、QEMUの登録時に保存したimageと経過時間が残る。
+            let mut table = format!("RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\n{id}\t").into_bytes();
             table.extend_from_slice(expected);
-            table.extend_from_slice(b"-\n");
+            table.extend_from_slice(format!("-\t{E2E_IMAGE}\n").as_bytes());
             let listed =
                 run_with_timeout(minictr, &record("list", &[]), None, &[], COMMAND_TIMEOUT)?;
-            if listed.status.code() != Some(0) || listed.stdout != table {
+            if listed.status.code() != Some(0)
+                || record_table_without_age(&listed.stdout).map(String::into_bytes) != Some(table)
+            {
                 return Err(problem(format!("{case}: 記録の一覧が不正: {listed:?}")));
             }
             let candidates =
@@ -1276,7 +1301,7 @@ fn run_supervised_cli(minictr: &Path, kernel: &Path, workspace: &Path) -> Result
                 .count();
             if gone.status.code() != Some(125)
                 || !gone.stdout.is_empty()
-                || listed.stdout != b"RECORD\tSTATE\tCODE\tINSTANCE\n"
+                || listed.stdout != b"RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n"
                 || left != 0
             {
                 return Err(problem(format!(
@@ -4625,6 +4650,38 @@ mod tests {
 
         assert_eq!(parsed.manifest.name(), E2E_IMAGE);
         assert_eq!(parsed.elf, hello_elf_bytes());
+    }
+
+    // Catches the E2E accepting a `record list` row whose AGE column is
+    // missing, `-`, malformed or implausibly old for a run it just made.
+    #[test]
+    fn record_tables_are_compared_without_their_age_column() {
+        let table = b"RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n\
+            r-1-2-0\texited\t42\t-\thello\t3s\n\
+            r-1-2-1\trunning\t-\ti-9\thello\t2m\n";
+        assert_eq!(
+            record_table_without_age(table).as_deref(),
+            Some(
+                "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\n\
+                r-1-2-0\texited\t42\t-\thello\n\
+                r-1-2-1\trunning\t-\ti-9\thello\n"
+            )
+        );
+        let header = "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\tAGE\n";
+        for broken in [
+            "RECORD\tSTATE\tCODE\tINSTANCE\tIMAGE\n".to_owned(),
+            format!("{header}r-1-2-0\texited\t42\t-\thello\t-\n"),
+            format!("{header}r-1-2-0\texited\t42\t-\thello\t3h\n"),
+            format!("{header}r-1-2-0\texited\t42\t-\thello\ts\n"),
+            format!("{header}r-1-2-0\texited\t42\t-\thello\t3s"),
+            format!("{header}r-1-2-0\n"),
+        ] {
+            assert_eq!(
+                record_table_without_age(broken.as_bytes()),
+                None,
+                "{broken:?}"
+            );
+        }
     }
 
     // Catches an empty leftover scan that misses names or reports an

@@ -31,6 +31,9 @@ guest終了は`Guest`、timeout・protocol・QEMU・cleanupの失敗は`HostFail
 
 共有logと確定結果はQEMU/payloadの回収後も残し、`remove`で明示したときだけ消す。保持期間による自動削除はまだない。
 `list`は`results/`の記録名だけを返し、内容の検査は`observe`に任せる。
+QEMUを登録した記録は、登録時のstateを記録内の`instance`へ0600で保存する。
+`linked_instance`はこのstateをQEMUの生死を問わずに返し、CLIの`record list`はIMAGE列とAGE列に使う。
+停止用リンクとして使えるかは、`active_instance`が現boot・登録中のstate・process identityの一致で別に確かめる。
 `remove`は確定済みの記録と監視役を失った記録だけを消す。監視役が生きている記録と、生死を確かめられない記録（exec途中の一時的な読取失敗）は消さない。
 `observe`はこの読取失敗をUnknownへ倒すが、削除は取り消せないので逆側へ倒す。停止用リンクが有効な記録も消さず、先に`stop`させる。
 検査を通った記録directoryは`.removing-<id>`へrenameしてIDから外してから中身を消し、途中で止まった削除は同じIDの`remove`が完了させる。
