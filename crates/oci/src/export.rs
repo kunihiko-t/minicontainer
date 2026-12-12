@@ -344,6 +344,28 @@ mod tests {
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
+    // Catches an OS error being retried as if the temporary name were taken:
+    // only AlreadyExists moves on to the next name, so a parent that is a
+    // regular file fails at once with the temporary path and the OS message.
+    #[test]
+    fn fresh_temp_dir_reports_an_os_error_without_retrying() {
+        let root = fixture_root();
+        fs::create_dir_all(&root).expect("root");
+        let file = root.join("file");
+        fs::write(&file, b"x").expect("file");
+
+        match fresh_temp_dir(&file.join("layout")) {
+            Err(OciError::CreateTemp { path, message }) => {
+                assert_eq!(path.parent(), Some(file.as_path()));
+                let name = path.file_name().expect("name").to_string_lossy();
+                assert!(name.starts_with(".layout.tmp."), "{name}");
+                assert_ne!(message, "temporary directory names are exhausted");
+            }
+            other => panic!("expected CreateTemp, got {other:?}"),
+        }
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     fn fixture_root() -> PathBuf {
         static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
