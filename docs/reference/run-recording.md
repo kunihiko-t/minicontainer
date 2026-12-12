@@ -1,8 +1,9 @@
 # 監視と永続結果の内部基盤
 
 `minicontainer-runtime::RunRecords`は、呼び出しprocessがQEMUを所有して監視するopt-in APIである。
-この基盤を使う公開CLIは[監視起動と再接続](supervised-v1.md)の`start`・`status`・`logs`・`record`であり、daemon登録とv2 detachedはまだ提供しない。
-既存のforeground、v1 detached、state v1、`ps`と`stop`の意味を変更しない。
+この基盤を使う公開CLIは[監視起動と再接続](supervised-v1.md)の`start`・`status`・`logs`・`record`であり、manifest v1とv2のbundleを扱う。
+daemon登録はまだ提供しない。
+既存のforeground、detached、state v1、`ps`と`stop`の意味を変更しない。
 Rust crate API自体は[公開互換性保証](compatibility.md)の対象外である。
 
 ## 保存先と観測
@@ -50,4 +51,4 @@ cargo run -p minicontainer-runtime --example record-run --locked -- "$STORE" "$B
 stdoutの`record=`行が保存名であり、共有logは上記の明示保存先に残る。
 通常の`cargo xtask check`は実QEMUで正常42、timeout、既存stopとの競合、確定結果の再読取、共有log一致とcleanupを検査する。
 host検査には監視役終了、別boot、identity不一致、異なるownerのhandle、部分snapshot、保存失敗、権限とsymlinkを含む。
-この基盤を使ったv1監視起動・再接続は [start/status](supervised-v1.md) を参照。次段の候補はv2 detachedである。
+この基盤を使った監視起動・再接続は [start/status](supervised-v1.md) を参照。

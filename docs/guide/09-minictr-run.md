@@ -160,7 +160,7 @@ elf-bytes: 4096
 
 manifest引数の内容は表示せず、件数だけを表示する。
 manifest v2では`name`と`args`は先頭imageの情報、`elf-bytes`は全imageのELF領域合計である。
-複数taskのforeground実行は[実行契約](../reference/multi-task.md)を参照する。
+複数taskの実行は[実行契約](../reference/multi-task.md)を参照する。
 未参照のtagは一覧に出るが、同じtagのinspectは`resolve`経由で失敗する。
 
 ## instanceの確認
@@ -394,5 +394,5 @@ directoryとFIFOなどの特殊file、欠落path、空ELF、不正な名前・�
 ELF中身のload可否は既存buildと同じくMiniOS loaderで検査する。
 同じ名前・引数・ELF bytes・順序ならpath表記に関係なく同じbundle bytes/digestになる。
 
-共有stdout/stderr、PID別結果と最終code、対応kernel、foregroundのみという制約は
+共有stdout/stderr、PID別結果と最終code、対応kernel、detached実行と監視起動での扱いは
 [複数task実行](../reference/multi-task.md)を参照する。

@@ -1,4 +1,7 @@
-//! v1監視起動と保存結果への再接続。従来のdetachとは独立した経路。
+//! 監視起動と保存結果への再接続。従来のdetachとは独立した経路。
+//!
+//! manifest v1とv2のbundleを受け付ける。v2のguest要件（minor 2以上の`Ready`と
+//! 全PIDの`ProcExit`）はforeground実行と同じruntimeの規則で確かめる。
 use super::*;
 use minicontainer_runtime::{
     RecordEntry, RecordStream, RecordedExit, RecordedObservation, Removal, RunRecords,
@@ -76,7 +79,7 @@ fn monitor(args: Vec<OsString>) -> io::Result<()> {
     io::stdin()
         .take(MAX_BUNDLE_LEN + 1)
         .read_to_end(&mut bundle)?;
-    validate_v1(&bundle)?;
+    validate_bundle(&bundle)?;
     install_signal_handlers();
     let store = PathBuf::from(&args[0]);
     let records = RunRecords::open(&store)?;
@@ -110,11 +113,9 @@ fn monitor(args: Vec<OsString>) -> io::Result<()> {
         .map_err(|e| invalid(&e.to_string()))?;
     Ok(())
 }
-fn validate_v1(bundle: &[u8]) -> io::Result<()> {
-    let parsed = parse(bundle).map_err(|e| invalid(&e.to_string()))?;
-    if parsed.manifest.version() != 1 {
-        return Err(invalid("startはv1 MiniBundleのみ対応する"));
-    }
+/// 監視役を起動する前に、MiniBundleとして読めることだけを確かめる。
+fn validate_bundle(bundle: &[u8]) -> io::Result<()> {
+    parse(bundle).map_err(|e| invalid(&e.to_string()))?;
     Ok(())
 }
 fn invalid(message: &str) -> io::Error {
@@ -184,7 +185,7 @@ pub fn start(args: &ResolvedRun, stdout: &mut dyn Write, stderr: &mut dyn Write)
         let bundle = RealStore
             .resolve(&args.store, &args.image)
             .map_err(|e| invalid(&e.to_string()))?;
-        validate_v1(&bundle)?;
+        validate_bundle(&bundle)?;
         install_signal_handlers();
         let deadline = Instant::now()
             .checked_add(args.timeout)

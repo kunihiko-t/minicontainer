@@ -225,11 +225,7 @@ impl<B: ProcessBackend> Runtime<B> {
             .checked_add(request.deadline)
             .ok_or(RuntimeError::InvalidDeadline)?;
         let bundle = minicontainer_bundle::parse(request.bundle).map_err(RuntimeError::Bundle)?;
-        let mut session = if bundle.manifest.version() == 2 {
-            Session::multi(bundle.manifest.images().count()).map_err(RuntimeError::Session)?
-        } else {
-            Session::new()
-        };
+        let mut session = session_for(&bundle)?;
         let payload = PayloadTemp::create(request.bundle)?;
         let command = match QemuCommand::new(request.kernel, payload.path(), request.resources) {
             Ok(command) => command,
@@ -370,6 +366,20 @@ fn start_forwarder<C: ProcessControl>(
     })?;
     let input = input.unwrap_or_else(|| Box::new(io::empty()));
     Ok(Some(StdinForwarder::spawn(writer, input)))
+}
+
+/// bundleのmanifest versionに合うUART sessionを作る。
+///
+/// v2では初期image数を渡し、全PIDの`ProcExit`と、minor 2以上の`Ready`を要求する。
+/// foregroundとdetachedは同じ規則でguestの起動を確かめる。
+pub(crate) fn session_for(
+    bundle: &minicontainer_bundle::Bundle<'_>,
+) -> Result<Session, RuntimeError> {
+    if bundle.manifest.version() == 2 {
+        Session::multi(bundle.manifest.images().count()).map_err(RuntimeError::Session)
+    } else {
+        Ok(Session::new())
+    }
 }
 
 fn finish_without_child(

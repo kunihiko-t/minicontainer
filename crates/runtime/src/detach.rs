@@ -110,12 +110,7 @@ impl<D: DetachBackend> DetachedRuntime<D> {
             .checked_add(request.deadline)
             .ok_or(RuntimeError::InvalidDeadline)?;
         let bundle = minicontainer_bundle::parse(request.bundle).map_err(RuntimeError::Bundle)?;
-        if bundle.manifest.version() == 2 {
-            return Err(RuntimeError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "manifest v2 currently requires foreground execution",
-            )));
-        }
+        let session = crate::session_for(&bundle)?;
         let payload = PayloadTemp::create(request.bundle)?;
         let logs = DetachLogs {
             uart: payload.root().join("uart.log"),
@@ -163,7 +158,7 @@ impl<D: DetachBackend> DetachedRuntime<D> {
             pid: child.id(),
         };
 
-        match self.await_ready(&mut child, &logs, deadline, request.interrupts) {
+        match self.await_ready(&mut child, &logs, session, deadline, request.interrupts) {
             // payload dirはQEMUが書き続けるuart.logを含むため、以後の回収は
             // `stop`がstate file経由で行う。
             Ok(()) => {
@@ -188,14 +183,17 @@ impl<D: DetachBackend> DetachedRuntime<D> {
     /// guest ReadyがUART logへ現れるのを待つ。QEMUの早期終了、hostへの
     /// signal着信、期限切れはすべて起動失敗であり、呼び出し側がprocessと
     /// 残骸を畳む。
+    ///
+    /// `session`はbundleのmanifest versionに合わせて作ったもので、v2では
+    /// minor 2以上の`Ready`だけを起動完了とみなす。
     fn await_ready(
         &self,
         child: &mut D::Child,
         logs: &DetachLogs,
+        mut session: Session,
         deadline: Instant,
         interrupts: Option<&dyn InterruptSource>,
     ) -> Result<(), RuntimeError> {
-        let mut session = Session::new();
         let mut uart: Option<File> = None;
         loop {
             if Instant::now() >= deadline {
@@ -425,7 +423,7 @@ mod tests {
     use crate::{
         HostSignal, InstanceDir, InstanceRegistration, InstanceRow, InstanceStatus,
         InterruptSource, ProcessError, ProcessStatus, QemuCommand, QemuResources, RuntimeError,
-        SessionError, SignalObservation,
+        Session, SessionError, SignalObservation,
     };
     use minicontainer_bundle::{ImageSpec, build};
     use minios_abi::control::{FrameHeader, FrameKind, ReadyPayload};
@@ -523,14 +521,35 @@ mod tests {
     }
 
     fn ready_frame() -> Vec<u8> {
+        ready_frame_minor(0)
+    }
+
+    fn ready_frame_minor(abi_minor: u16) -> Vec<u8> {
         frame(
             FrameKind::Ready,
             &ReadyPayload {
                 abi_major: 1,
-                abi_minor: 0,
+                abi_minor,
             }
             .encode(),
         )
+    }
+
+    /// 2つのimageを持つmanifest v2のbundle。
+    fn multi_bundle() -> Vec<u8> {
+        minicontainer_bundle::build_multi(&[
+            ImageSpec {
+                name: "task",
+                args: &[],
+                elf: b"ELF",
+            },
+            ImageSpec {
+                name: "peer",
+                args: &["arg"],
+                elf: b"ELF",
+            },
+        ])
+        .unwrap()
     }
 
     /// handshakeでUART logへ書き込むbytesとchildの挙動を制御するbackend。
@@ -823,6 +842,7 @@ mod tests {
             .await_ready(
                 &mut child,
                 &logs,
+                Session::new(),
                 Instant::now() + Duration::from_secs(1),
                 None,
             )
@@ -881,6 +901,7 @@ mod tests {
                 .await_ready(
                     &mut child,
                     &logs,
+                    Session::new(),
                     Instant::now() + Duration::from_secs(1),
                     None,
                 )
@@ -934,6 +955,7 @@ mod tests {
                 .await_ready(
                     &mut StillRunning,
                     &logs,
+                    Session::new(),
                     Instant::now() + Duration::from_secs(1),
                     None,
                 )
@@ -970,6 +992,7 @@ mod tests {
                 .await_ready(
                     &mut child,
                     &logs,
+                    Session::new(),
                     Instant::now() + Duration::from_secs(1),
                     None,
                 )
@@ -1214,32 +1237,106 @@ mod tests {
         assert!(dir.list().unwrap().is_empty());
     }
 
-    // v2拒否ではprocess、payload、instanceを作らない。
+    // Production break caught: `run --detach` refusing manifest v2 bundles.
+    // A v2 bundle whose guest announces multi-task support (minor 2) must
+    // register a live instance that `stop` can still collect.
     #[test]
-    fn multi_bundle_is_rejected_before_detached_side_effects() {
+    #[cfg(unix)]
+    fn a_multi_bundle_detaches_after_a_multi_task_ready() {
         let root = TempRoot::create();
         let dir = InstanceDir::open(&root.0).unwrap();
         let trace = Rc::new(RefCell::new(Vec::new()));
-        let payload = captured_root();
-        let runtime = DetachedRuntime::new(FakeDetachBackend::new(
-            trace.clone(),
-            payload.clone(),
-            Rc::new(RefCell::new(None)),
-        ));
-        let bundle = minicontainer_bundle::build_multi(&[minicontainer_bundle::ImageSpec {
-            name: "task",
-            args: &[],
-            elf: b"ELF",
-        }])
-        .unwrap();
+        let payload_root = captured_root();
+        let released: Rc<RefCell<Option<Child>>> = Rc::new(RefCell::new(None));
+        let sleeper = spawn_sleeper();
+        let pid = sleeper.id();
+        let mut backend =
+            FakeDetachBackend::new(trace.clone(), payload_root.clone(), released.clone())
+                .with_sleeper(sleeper);
+        backend.uart_bytes = ready_frame_minor(2);
+        let runtime = DetachedRuntime::new(backend);
         let program = helper_program();
-        assert!(matches!(
-            runtime.run(detached_request(&bundle, &dir, program.as_os_str(), None)),
-            Err(RuntimeError::Io(_))
-        ));
-        assert!(trace.borrow().is_empty());
-        assert!(payload.borrow().is_none());
+
+        let instance = runtime
+            .run(detached_request(
+                &multi_bundle(),
+                &dir,
+                program.as_os_str(),
+                None,
+            ))
+            .unwrap();
+
+        assert_eq!(instance.id, format!("i-{pid}"));
+        let rows = dir.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            InstanceRow::Known { id, status, state } => {
+                assert_eq!(id, &instance.id);
+                assert_eq!(*status, InstanceStatus::Live);
+                assert!(state.payload.join("payload.mcb").exists());
+            }
+            InstanceRow::Corrupt { id } => panic!("expected a live row, got corrupt {id}"),
+        }
+        assert_eq!(trace.borrow().as_slice(), ["spawn"]);
+
+        let released_child = released
+            .borrow_mut()
+            .take()
+            .expect("release parks the child");
+        let reaper = std::thread::spawn(move || {
+            let mut child = released_child;
+            let _ = child.wait();
+        });
+        let report = dir.stop(&instance.id, Duration::from_secs(2)).unwrap();
+        reaper.join().unwrap();
+        assert_eq!(report.outcome, crate::StopOutcome::Stopped);
         assert!(dir.list().unwrap().is_empty());
+        assert!(!payload_root.borrow().as_ref().unwrap().exists());
+    }
+
+    // Production break caught: a detached v2 run accepting a guest that
+    // cannot run several initial processes. Foreground runs refuse a Ready
+    // below minor 2 for v2, and detached runs must not register one either.
+    #[test]
+    #[cfg(unix)]
+    fn a_multi_bundle_refuses_a_ready_without_multi_task_support() {
+        let root = TempRoot::create();
+        let dir = InstanceDir::open(&root.0).unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let payload_root = captured_root();
+        let sleeper = spawn_sleeper();
+        let mut backend = FakeDetachBackend::new(
+            trace.clone(),
+            payload_root.clone(),
+            Rc::new(RefCell::new(None)),
+        )
+        .with_sleeper(sleeper);
+        backend.uart_bytes = ready_frame_minor(1);
+        let runtime = DetachedRuntime::new(backend);
+        let program = helper_program();
+
+        let error = runtime
+            .run(detached_request(
+                &multi_bundle(),
+                &dir,
+                program.as_os_str(),
+                None,
+            ))
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                RuntimeError::Session(SessionError::UnsupportedReadyAbi(ReadyPayload {
+                    abi_major: 1,
+                    abi_minor: 1,
+                }))
+            ),
+            "expected an unsupported Ready, got {error:?}"
+        );
+        assert_eq!(trace.borrow().as_slice(), ["spawn", "reap"]);
+        assert!(dir.list().unwrap().is_empty());
+        assert!(!payload_root.borrow().as_ref().unwrap().exists());
     }
 
     // Catches a bundle being spawned before validation: parse must reject
