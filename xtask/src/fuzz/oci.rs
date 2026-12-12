@@ -255,6 +255,8 @@ mod tests {
 
     #[test]
     fn seeds_resolve_to_the_files_export_writes() {
+        // zipは短い方で止まるため、seedが一つも作られなくても下の比較は通ってしまう。
+        assert_eq!(builtin_seeds().len(), SEEDS.len());
         for ((name, args, elf), seed) in SEEDS.into_iter().zip(builtin_seeds()) {
             let bundle = minicontainer_bundle::build(ImageSpec { name, args, elf })
                 .expect("seed bundle builds");

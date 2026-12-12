@@ -463,20 +463,25 @@ pub fn run(command: Command) -> Result<(), XtaskError> {
         Command::Dist(args) => dist::run(&workspace_root(), &args).map_err(XtaskError::Dist),
         Command::Fuzz(args) => {
             let report = fuzz::run(&args.config(&workspace_root()))?;
-            let noun = if report.iters_run == 1 {
-                "input"
-            } else {
-                "inputs"
-            };
-            println!(
-                "fuzz {}: {} {noun} passed without findings (seed {})",
-                report.target.name(),
-                report.iters_run,
-                report.seed
-            );
+            println!("{}", fuzz_summary(&report));
             Ok(())
         }
     }
+}
+
+/// findingなしで終わったfuzz実行の一行要約。
+fn fuzz_summary(report: &fuzz::FuzzReport) -> String {
+    let noun = if report.iters_run == 1 {
+        "input"
+    } else {
+        "inputs"
+    };
+    format!(
+        "fuzz {}: {} {noun} passed without findings (seed {})",
+        report.target.name(),
+        report.iters_run,
+        report.seed
+    )
 }
 
 #[cfg(test)]
@@ -772,5 +777,120 @@ mod tests {
         assert!(Phase::DocsLinks.cargo_invocation(root).is_none());
         assert!(Phase::PublicationFiles.cargo_invocation(root).is_none());
         assert!(Phase::EndToEnd.cargo_invocation(root).is_none());
+    }
+
+    // Catches a phase without a Cargo command whose progress line panics
+    // instead of naming it: each such phase has its own label.
+    #[test]
+    fn phases_without_cargo_commands_have_their_own_labels() {
+        assert_eq!(Phase::DocsLinks.command(), "check local Markdown links");
+        assert_eq!(
+            Phase::PublicationFiles.command(),
+            "check publication policy"
+        );
+        assert_eq!(Phase::FuzzSmoke.command(), "run bounded fuzz smoke");
+        assert_eq!(
+            Phase::EndToEnd.command(),
+            "run real QEMU end-to-end verification"
+        );
+    }
+
+    // Catches a phase routed to the wrong checker or to none: each phase
+    // without a Cargo command must reach its own module, which reports the
+    // missing workspace in its own error.
+    #[test]
+    fn phases_without_cargo_commands_run_their_own_checkers() {
+        let missing = std::env::temp_dir().join(format!(
+            "minicontainer-xtask-missing-workspace-{}",
+            std::process::id()
+        ));
+        assert!(!missing.exists());
+
+        assert!(matches!(
+            execute_phase(&missing, Phase::DocsLinks),
+            Err(XtaskError::Docs(docs::DocsError::Read { path, .. })) if path == missing
+        ));
+        assert!(matches!(
+            execute_phase(&missing, Phase::PublicationFiles),
+            Err(XtaskError::Publication(publication::PublicationError::Read { path, .. }))
+                if path == missing
+        ));
+        assert!(matches!(
+            execute_phase(&missing, Phase::FuzzSmoke),
+            Err(XtaskError::Fuzz(fuzz::FuzzError::MissingCorpus { path }))
+                if path == missing.join("xtask/corpus/bundle")
+        ));
+        // EndToEndは実QEMUとMiniOSの取得まで進むため、ここでは呼ばない。
+    }
+
+    // Catches a phase failure printed as nothing: the gate prints the
+    // action's own error, or the output error that stopped it.
+    #[test]
+    fn phase_run_errors_print_the_failure_they_carry() {
+        assert_eq!(
+            PhaseRunError::<&str>::Action("clippy failed").to_string(),
+            "clippy failed"
+        );
+        let closed = io::Error::new(io::ErrorKind::BrokenPipe, "closed");
+        assert_eq!(
+            PhaseRunError::<&str>::Output(OutputError::new("phase start output", closed))
+                .to_string(),
+            "could not write phase start output: closed"
+        );
+    }
+
+    // Catches an XtaskError that drops its cause: whoever walks the error
+    // chain must reach the module error, whose message is the one printed.
+    #[test]
+    fn xtask_errors_expose_the_wrapped_error_as_their_source() {
+        let errors = [
+            XtaskError::Tool(tools::ToolError::MissingRustTarget),
+            XtaskError::Cargo(cargo::CargoError::Spawn {
+                command: "cargo fmt".to_owned(),
+                error: "cargo is not installed".to_owned(),
+            }),
+            XtaskError::Dist(dist::DistError::VerifyFailed {
+                message: "bad".to_owned(),
+            }),
+            XtaskError::Fuzz(fuzz::FuzzError::MissingCorpus {
+                path: PathBuf::from("corpus/bundle"),
+            }),
+            XtaskError::Output(OutputError::new(
+                "phase start output",
+                io::Error::new(io::ErrorKind::BrokenPipe, "closed"),
+            )),
+        ];
+
+        for error in errors {
+            let source = std::error::Error::source(&error)
+                .unwrap_or_else(|| panic!("{error} must keep its cause"));
+            assert_eq!(source.to_string(), error.to_string());
+        }
+    }
+
+    // Catches the fuzz summary's noun flipped: one input is singular, and
+    // zero or several are plural.
+    #[test]
+    fn fuzz_summary_counts_inputs_with_the_right_noun() {
+        let summary = |iters_run| {
+            fuzz_summary(&fuzz::FuzzReport {
+                target: fuzz::FuzzTarget::Bundle,
+                seed: 7,
+                iters_run,
+            })
+        };
+
+        assert_eq!(
+            summary(1),
+            "fuzz bundle: 1 input passed without findings (seed 7)"
+        );
+        assert_eq!(
+            summary(0),
+            "fuzz bundle: 0 inputs passed without findings (seed 7)"
+        );
+        assert_eq!(
+            summary(2),
+            "fuzz bundle: 2 inputs passed without findings (seed 7)"
+        );
     }
 }

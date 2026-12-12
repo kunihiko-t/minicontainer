@@ -610,4 +610,92 @@ mod tests {
         assert!(display.contains("stdout:\nstdout diagnostic"));
         assert!(display.contains("stderr:\nstderr diagnostic"));
     }
+
+    // Catches a failure report that names the wrong command: the command
+    // line in a diagnostic is what the developer copies to rerun it.
+    #[test]
+    fn command_lines_join_the_program_and_its_arguments() {
+        assert_eq!(
+            setup_commands().map(SetupCommand::command_line),
+            [
+                "rustc --version",
+                "rustup target list --installed",
+                "qemu-system-riscv64 --version",
+                "git --version",
+            ]
+        );
+    }
+
+    // Catches a tool runner that reports an outcome it did not observe: it
+    // must return what the program printed, keep the status and both
+    // streams of a failure, and name a program that is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn programs_return_their_stdout_or_the_failure_they_produced() {
+        // stderrに書いても、成功ならstdoutだけを返す。
+        assert_eq!(
+            require_program("sh", &["-c", "printf 'version 1'; printf note >&2"]),
+            Ok("version 1".to_owned())
+        );
+        assert_eq!(
+            run_command(SetupCommand {
+                program: "sh",
+                arguments: &["-c", "printf out; printf err >&2; exit 3"],
+            }),
+            Err(ToolError::CommandFailed {
+                command: "sh -c printf out; printf err >&2; exit 3".to_owned(),
+                status: Some(3),
+                stdout: "out".to_owned(),
+                stderr: "err".to_owned(),
+            })
+        );
+        assert_eq!(
+            require_program("minicontainer-xtask-missing-program", &["--version"]),
+            Err(ToolError::CommandUnavailable(
+                "minicontainer-xtask-missing-program"
+            ))
+        );
+    }
+
+    // Catches the pre-release suffix check loosened or inverted: letters,
+    // digits and dots make a real but unsupported Rust, and any other
+    // character makes the output malformed.
+    #[test]
+    fn rustc_suffixes_allow_only_letters_digits_and_dots() {
+        assert_eq!(
+            parse_rustc_version("rustc 1.98.0-beta.1 (fixture)\n"),
+            Err(ToolError::UnsupportedRustcVersion(
+                "1.98.0-beta.1".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_rustc_version("rustc 1.98.0-beta_1 (fixture)\n"),
+            Err(ToolError::MalformedRustcVersion)
+        );
+    }
+
+    // Catches an upgrade hint that is empty or meant for another system: a
+    // QEMU below the floor must say how to upgrade it on this host.
+    #[test]
+    fn old_qemu_names_the_floor_and_the_upgrade_for_the_host() {
+        assert_eq!(
+            qemu_install_message(HostPlatform::Macos),
+            "Upgrade it with: brew upgrade qemu"
+        );
+        assert_eq!(
+            qemu_install_message(HostPlatform::Ubuntu),
+            "Upgrade it with: sudo apt-get update && sudo apt-get install qemu-system-misc"
+        );
+        assert_eq!(
+            qemu_install_message(HostPlatform::Other),
+            "Upgrade the installed QEMU package."
+        );
+        assert_eq!(
+            ToolError::UnsupportedQemuVersion(Version::new(8, 1, 9)).to_string(),
+            format!(
+                "QEMU 8.1.9 is too old; QEMU 8.2.0 or newer is required. {}",
+                qemu_install_message(HostPlatform::current())
+            )
+        );
+    }
 }
