@@ -891,6 +891,20 @@ fn run_supervised_multi(minictr: &Path, kernel: &Path) -> Result<(), E2EError> {
         {
             return Err(problem(format!("v2の保存logが不正: {logs:?}")));
         }
+        // `--tail 1`は二つのlogのそれぞれで末尾1行だけを出す。
+        let tail = run_with_timeout(
+            minictr,
+            &args(
+                "logs",
+                &[OsStr::new("--tail"), OsStr::new("1"), OsStr::new(&id)],
+            ),
+            None,
+            &[],
+            COMMAND_TIMEOUT,
+        )?;
+        if tail.status.code() != Some(0) || tail.stdout != E2E_STDOUT || tail.stderr != E2E_STDERR {
+            return Err(problem(format!("v2の保存logの末尾が不正: {tail:?}")));
+        }
         Ok(())
     })();
     // 検証の失敗を残骸の検査より先に報告する。

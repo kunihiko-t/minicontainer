@@ -584,6 +584,7 @@ pub fn record_prune(
 /// logの長さの一致も確かめる。未確定の記録はその時点までに保存したbyteを
 /// 出すだけで、実行の成否は表さない（状態は`status`が答える）。
 /// 二つのlogを読み切ってから書くため、読取失敗で出力が途中まで出ることはない。
+/// `--tail N`では、二つのlogのそれぞれで末尾N行だけを出す（`tail_start`）。
 ///
 /// `--follow`では`follow`が、監視役が書き込み得る間は増えた分を出し続ける。
 pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
@@ -593,6 +594,7 @@ pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn W
             follow(
                 &records,
                 &args.id,
+                args.tail,
                 &CliInterrupts,
                 FOLLOW_POLL,
                 stdout,
@@ -616,9 +618,9 @@ pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn W
         ))
     })();
     let written = saved.and_then(|(out, err)| {
-        stdout.write_all(&out)?;
+        stdout.write_all(tail_of(&out, args.tail))?;
         stdout.flush()?;
-        stderr.write_all(&err)?;
+        stderr.write_all(tail_of(&err, args.tail))?;
         stderr.flush()
     });
     match written {
@@ -638,15 +640,31 @@ pub fn logs(args: &cli::ResolvedLogs, stdout: &mut dyn Write, stderr: &mut dyn W
 /// 保存長とlogの長さの一致を確かめるため、出したbyteの合計は`logs`と同じに
 /// なる。実行を止めるのは`stop`の役目であり、signalで中断しても実行は続く。
 /// 途中で読めなくなった場合、それまでに出したbyteはそのまま残る。
+///
+/// `tail`があれば、追従を始める時点の保存分は末尾`tail`行だけを出し、
+/// その後に増えた分は全て出す。logは短くならないため、始める位置はその後の
+/// 周回でも有効である。
 fn follow(
     records: &RunRecords,
     id: &str,
+    tail: Option<usize>,
     interrupts: &dyn InterruptSource,
     poll: Duration,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> io::Result<()> {
-    let (mut out, mut err) = (0, 0);
+    let (mut out, mut err) = match tail {
+        None => (0, 0),
+        Some(lines) => {
+            records.observe(id)?;
+            let start = |stream| {
+                records
+                    .read_log(id, stream)
+                    .map(|bytes| tail_start(&bytes, lines))
+            };
+            (start(RecordStream::Stdout)?, start(RecordStream::Stderr)?)
+        }
+    };
     loop {
         let writing = records.may_write(id)?;
         records.observe(id)?;
@@ -663,6 +681,27 @@ fn follow(
         }
         std::thread::sleep(poll);
     }
+}
+
+/// `lines`の指定があれば`bytes`の末尾`lines`行を、なければ全体を返す。
+fn tail_of(bytes: &[u8], lines: Option<usize>) -> &[u8] {
+    lines.map_or(bytes, |lines| &bytes[tail_start(bytes, lines)..])
+}
+
+/// `bytes`の末尾`lines`行が始まるoffsetを返す。行は`\n`で終わり、改行で
+/// 終わらない最後の行も1行と数える。`lines`が行数以上なら0を返す。
+fn tail_start(bytes: &[u8], lines: usize) -> usize {
+    if lines == 0 {
+        return bytes.len();
+    }
+    // 最後の改行は最後の行の終わりなので、行の区切りとしては数えない。
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    body.iter()
+        .enumerate()
+        .rev()
+        .filter(|&(_, &byte)| byte == b'\n')
+        .nth(lines - 1)
+        .map_or(0, |(index, _)| index + 1)
 }
 
 /// logの`offset` byte目以降に増えた分を書き、書いたbyte数を返す。
@@ -773,6 +812,7 @@ mod tests {
             cli::ResolvedLogs {
                 id: id.into(),
                 follow: false,
+                tail: None,
                 store: self.0.clone(),
             }
         }
@@ -842,6 +882,57 @@ mod tests {
     }
 
     #[test]
+    fn tail_keeps_the_last_lines_of_a_log() {
+        let cases: [(&[u8], usize, &[u8]); 11] = [
+            (b"a\nb\nc\n", 1, b"c\n"),
+            (b"a\nb\nc\n", 2, b"b\nc\n"),
+            (b"a\nb\nc\n", 3, b"a\nb\nc\n"),
+            (b"a\nb\nc\n", 9, b"a\nb\nc\n"),
+            (b"a\nb\nc\n", 0, b""),
+            // 改行で終わらない最後の行も1行と数える。
+            (b"a\nb", 1, b"b"),
+            (b"a\nb", 2, b"a\nb"),
+            // 空の行も1行である。
+            (b"a\n\n\n", 2, b"\n\n"),
+            (b"\n", 1, b"\n"),
+            (b"", 3, b""),
+            // `\r`は行の一部として残る。
+            (b"a\r\nb\r\n", 1, b"b\r\n"),
+        ];
+        for (bytes, lines, expected) in cases {
+            assert_eq!(tail_of(bytes, Some(lines)), expected, "{bytes:?} {lines}");
+        }
+        assert_eq!(tail_of(b"a\nb\n", None), b"a\nb\n");
+    }
+
+    #[test]
+    fn logs_tail_prints_the_last_lines_of_each_stream() {
+        let store = LogStore::new("tail");
+        let mut run = RunRecords::open(&store.0).unwrap().begin().unwrap();
+        run.push(&SessionEvent::Stdout(b"one\ntwo\n".to_vec()))
+            .unwrap();
+        run.push(&SessionEvent::Stderr(b"warn\nlast".to_vec()))
+            .unwrap();
+        run.push(&SessionEvent::Stdout(b"three\n".to_vec()))
+            .unwrap();
+        let cases: [(usize, &[u8], &[u8]); 3] = [
+            (1, b"three\n", b"last"),
+            (2, b"two\nthree\n", b"warn\nlast"),
+            (0, b"", b""),
+        ];
+        for (tail, stdout, stderr) in cases {
+            let mut args = store.args(run.id());
+            args.tail = Some(tail);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+
+            // 行はstreamごとに数え、二つのlogのそれぞれから末尾を出す。
+            assert_eq!(logs(&args, &mut out, &mut err), 0, "{tail}");
+            assert_eq!(out, stdout, "{tail}");
+            assert_eq!(err, stderr, "{tail}");
+        }
+    }
+
+    #[test]
     fn logs_fail_without_output_when_the_record_cannot_be_read() {
         let store = LogStore::new("missing");
         RunRecords::open(&store.0).unwrap();
@@ -849,6 +940,7 @@ mod tests {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let mut args = store.args("r-1-2-3");
             args.follow = follow;
+            args.tail = Some(1);
 
             assert_eq!(logs(&args, &mut out, &mut err), RUNTIME_EXIT);
             assert!(out.is_empty());
@@ -889,9 +981,9 @@ mod tests {
                 interrupt,
             }
         }
-        fn follow(&self, records: &RunRecords, id: &str) -> io::Result<()> {
+        fn follow(&self, records: &RunRecords, id: &str, tail: Option<usize>) -> io::Result<()> {
             let (mut out, mut err) = (self.stdout.clone(), self.stderr.clone());
-            follow(records, id, self, Duration::ZERO, &mut out, &mut err)
+            follow(records, id, tail, self, Duration::ZERO, &mut out, &mut err)
         }
     }
     impl InterruptSource for Script {
@@ -935,7 +1027,7 @@ mod tests {
         let script = Script::new(run, false);
 
         // 周回ごとに増えた分だけを出し、監視役が止まった後の周回で読み切って終わる。
-        script.follow(&records, &id).unwrap();
+        script.follow(&records, &id, None).unwrap();
         assert_eq!(
             *script.seen.borrow(),
             [
@@ -956,6 +1048,44 @@ mod tests {
     }
 
     #[test]
+    fn logs_follow_with_tail_starts_from_the_last_saved_lines() {
+        let cases: [(usize, &[u8], &[u8]); 2] = [
+            (1, b"hello\nbye\ntail\n", b"warn\ndone\n"),
+            (0, b"bye\ntail\n", b"done\n"),
+        ];
+        for (tail, stdout, stderr) in cases {
+            let store = LogStore::new(&format!("follow-tail-{tail}"));
+            let records = RunRecords::open(&store.0).unwrap();
+            let mut run = records.begin().unwrap();
+            let id = run.id().to_owned();
+            run.push(&SessionEvent::Stdout(b"old\nhello\n".to_vec()))
+                .unwrap();
+            run.push(&SessionEvent::Stderr(b"warn\n".to_vec())).unwrap();
+            let script = Script::new(run, false);
+
+            // 始める時点の保存分は末尾だけを出し、その後に増えた分は全て出す。
+            script.follow(&records, &id, Some(tail)).unwrap();
+            assert_eq!(*script.stdout.0.borrow(), stdout, "{tail}");
+            assert_eq!(*script.stderr.0.borrow(), stderr, "{tail}");
+        }
+
+        // もう書き込まれない記録では、`--tail`だけの`logs`と同じ内容を出してすぐ終わる。
+        let store = LogStore::new("follow-tail-settled");
+        let mut run = RunRecords::open(&store.0).unwrap().begin().unwrap();
+        run.push(&SessionEvent::Stdout(b"a\nb\nc\n".to_vec()))
+            .unwrap();
+        let id = run.id().to_owned();
+        drop(run);
+        let mut args = store.args(&id);
+        args.follow = true;
+        args.tail = Some(2);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(logs(&args, &mut out, &mut err), 0);
+        assert_eq!(out, b"b\nc\n");
+        assert!(err.is_empty());
+    }
+
+    #[test]
     fn logs_follow_stops_on_a_signal_and_leaves_the_run_alone() {
         let store = LogStore::new("follow-signal");
         let records = RunRecords::open(&store.0).unwrap();
@@ -965,7 +1095,7 @@ mod tests {
             .unwrap();
         let script = Script::new(run, true);
 
-        let error = script.follow(&records, &id).unwrap_err();
+        let error = script.follow(&records, &id, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         // 中断までに出したbyteは残り、実行は続いている。
         assert_eq!(*script.stdout.0.borrow(), b"hello\n");

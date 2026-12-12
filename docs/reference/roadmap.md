@@ -48,7 +48,7 @@ v1.2.0では、v1 bundleの監視起動（`start`）と、保存結果への再�
 
 v1.2.0の後、mainには次の操作を加えた。これらはまだreleaseに含まれない。
 
-- 保存logの表示（`logs`）と、実行中の記録への追従（`logs --follow`）
+- 保存logの表示（`logs`）と、実行中の記録への追従（`logs --follow`）、末尾の行だけの表示（`logs --tail N`）
 - 監視記録の一覧と削除（`record list`、`record remove`、`record prune`）
 - 記録IDを渡した監視起動の停止（`stop r-...`）
 - manifest v2 bundleの監視起動とdetached実行、`status`によるv2記録のPID別結果の表示

@@ -140,8 +140,9 @@ READMEとguideに記した`minictr` commandは、次の2経路で実行可能性
 `minictr logs` は `start` の記録IDだけを受理し、保存したguestのstdoutとstderrをそれぞれhostのstdoutとstderrへbyteのまま出して0で終わる。
 exitedとfailedの記録は保存長との一致を確かめてから出し、runningとunknownはその時点までの保存分を出す。
 読取失敗は標準出力へ何も出さずに125、`i-<pid>` やIDの構文不正は2で終わる。二つのstreamの前後関係は保証しない。
-`--follow` は監視役が書き込み得る間は増えた分を出し続け、記録が確定（または監視役を失ってunknownに）した後に0で終わる。出したbyteの合計は `logs` と一致する。SIGINT/SIGTERMは追従だけを中断して125で終わり、実行は継続する。追従の途中の読取失敗は、出したbyteを残して125で終わる。
-検証根拠は unit test（`logs_split_saved_output_back_onto_stdout_and_stderr`、`logs_fail_without_output_when_the_record_cannot_be_read`、`logs_rejects_other_ids_and_options_before_touching_the_store`、`logs_takes_one_record_id_and_an_optional_store`、`logs_follow_prints_new_output_until_the_supervisor_stops_writing`、`logs_follow_stops_on_a_signal_and_leaves_the_run_alone`、`logs_are_read_from_an_offset_and_never_shrink`）と、通常実QEMU E2E（正常終了とecho終了後の出力一致、実行中の記録の0、instance idの拒否、起動直後からの `--follow` の出力一致と、期限で終わる実行を追従した後の待たない `status` の確定結果）である。詳細は [監視起動の契約](supervised-v1.md) にある。
+`--tail N` はstdoutとstderrのそれぞれで、保存分の末尾N行だけを出す（改行で終わらない最後の行も1行と数え、`0` なら何も出さない）。
+`--follow` は監視役が書き込み得る間は増えた分を出し続け、記録が確定（または監視役を失ってunknownに）した後に0で終わる。出したbyteの合計は `logs` と一致する。`--tail N` と併せると、追従を始める時点の保存分は末尾N行だけを出し、その後に増えた分は全て出す。SIGINT/SIGTERMは追従だけを中断して125で終わり、実行は継続する。追従の途中の読取失敗は、出したbyteを残して125で終わる。
+検証根拠は unit test（`logs_split_saved_output_back_onto_stdout_and_stderr`、`tail_keeps_the_last_lines_of_a_log`、`logs_tail_prints_the_last_lines_of_each_stream`、`logs_follow_with_tail_starts_from_the_last_saved_lines`、`logs_fail_without_output_when_the_record_cannot_be_read`、`logs_rejects_other_ids_and_options_before_touching_the_store`、`logs_takes_one_record_id_and_an_optional_store`、`logs_follow_prints_new_output_until_the_supervisor_stops_writing`、`logs_follow_stops_on_a_signal_and_leaves_the_run_alone`、`logs_are_read_from_an_offset_and_never_shrink`）と、通常実QEMU E2E（正常終了とecho終了後の出力一致、実行中の記録の0、instance idの拒否、起動直後からの `--follow` の出力一致と、期限で終わる実行を追従した後の待たない `status` の確定結果、2 taskのv2記録への `--tail 1` がstreamごとに末尾1行を出すこと）である。詳細は [監視起動の契約](supervised-v1.md) にある。
 
 ## 監視記録の停止
 
